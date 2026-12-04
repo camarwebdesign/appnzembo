@@ -11,6 +11,7 @@ const { pool, query, initDb } = require('./db');
 const { registerSaspayRoutes } = require('./saspay');
 const { renderOtpEmailHtml, renderCollabInviteEmailHtml, sendNzemboEmail } = require('./emails');
 const r2Storage = require('./r2');
+const security = require('./security');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -39,13 +40,30 @@ try {
 } catch {}
 
 function getSupabaseEnv() {
-  const url = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || DEFAULT_SUPABASE_URL).replace(/\/+$/, '');
-  const anonKey = (process.env.SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || DEFAULT_SUPABASE_ANON_KEY).trim();
+  const url = (process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL).replace(/\/+$/, '');
+  const anonKey = (process.env.SUPABASE_ANON_KEY || DEFAULT_SUPABASE_ANON_KEY).trim();
   return { url, anonKey };
 }
 
 function getEngineApiKey() {
   return (process.env.SUNO_API_KEY || process.env.SUNO_BEARER_TOKEN || process.env.ENGINE_BEARER_TOKEN || DEFAULT_SUNO_API_KEY).trim();
+}
+
+function stripUpstreamSecrets(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj)) return obj.map(stripUpstreamSecrets);
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (/^(?:api_?key|secret|bearer|authorization|access_?key|service_?role)$/i.test(k)) continue;
+    if (typeof v === 'string') {
+      out[k] = v.replace(/\b(?:sunoapi\.org|erweima\.ai|redpandaai\.co|saspay\.me)\b/gi, 'nzembo');
+    } else if (v && typeof v === 'object') {
+      out[k] = stripUpstreamSecrets(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 app.use(cors());
@@ -305,20 +323,20 @@ function registerEngineProxyRoutes(targetApp) {
         lastStatus = upstream.status;
         lastPayload = parsed;
         if (upstream.ok || upstream.status === 400 || upstream.status === 422 || upstream.status === 429) {
-          return res.status(upstream.status).json(parsed);
+          return res.status(upstream.status).json(stripUpstreamSecrets(parsed));
         }
       } catch (err) {
-        lastPayload = { code: 502, msg: err.message };
+        lastPayload = { code: 502, msg: 'Service audio temporairement indisponible.' };
       }
     }
     await logAdminIncidentToDb({
       severity: 'error',
-      source: 'suno-engine-proxy',
+      source: 'audio-engine-proxy',
       title: `Erreur moteur audio (${lastStatus})`,
       message: (lastPayload && (lastPayload.msg || lastPayload.message || lastPayload.error)) || `HTTP ${lastStatus} sur ${cleanSub}`,
       details: { path: cleanSub, method, status: lastStatus }
     });
-    return res.status(lastStatus).json(lastPayload);
+    return res.status(lastStatus).json(stripUpstreamSecrets(lastPayload));
   });
 }
 
@@ -388,11 +406,16 @@ async function collectSupabaseCreationMediaUrls(candidateIds, authHeader = '') {
 async function deleteSupabaseCreationsRows(candidateIds, authHeader = '', expectedUserId = '') {
   try {
     const { url: sbUrl, anonKey } = getSupabaseEnv();
+    const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
     const orFilter = buildSupabaseOrFilter(candidateIds);
-    if (!sbUrl || !anonKey || !orFilter || !authHeader || !/^Bearer\s+/i.test(authHeader)) {
-      return { attempted: false, deleted: false };
+    const effectiveAuth = serviceKey
+      ? `Bearer ${serviceKey}`
+      : ((authHeader && /^Bearer\s+/i.test(authHeader)) ? authHeader : '');
+    const effectiveApiKey = serviceKey || anonKey;
+    if (!sbUrl || !effectiveApiKey || !orFilter || !effectiveAuth) {
+      return { attempted: false, deleted: false, count: 0 };
     }
-    const userFilter = expectedUserId && /^[0-9a-f-]{36}$/i.test(expectedUserId)
+    const userFilter = (!serviceKey && expectedUserId && /^[0-9a-f-]{36}$/i.test(expectedUserId))
       ? `&user_id=eq.${encodeURIComponent(expectedUserId)}`
       : '';
     const res = await fetch(
@@ -400,8 +423,8 @@ async function deleteSupabaseCreationsRows(candidateIds, authHeader = '', expect
       {
         method: 'DELETE',
         headers: {
-          apikey: anonKey,
-          Authorization: authHeader,
+          apikey: effectiveApiKey,
+          Authorization: effectiveAuth,
           Prefer: 'return=representation',
         },
       }
@@ -414,7 +437,73 @@ async function deleteSupabaseCreationsRows(candidateIds, authHeader = '', expect
       status: res.status,
     };
   } catch (err) {
-    return { attempted: true, deleted: false, error: err.message };
+    return { attempted: true, deleted: false, count: 0, error: err.message };
+  }
+}
+
+async function archiveSupabaseCreationsRows(candidateIds, authHeader = '', expectedUserId = '', archivedFlag = true) {
+  try {
+    const { url: sbUrl, anonKey } = getSupabaseEnv();
+    const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+    const orFilter = buildSupabaseOrFilter(candidateIds);
+    const effectiveAuth = serviceKey
+      ? `Bearer ${serviceKey}`
+      : ((authHeader && /^Bearer\s+/i.test(authHeader)) ? authHeader : '');
+    const effectiveApiKey = serviceKey || anonKey;
+    if (!sbUrl || !effectiveApiKey || !orFilter || !effectiveAuth) {
+      return { attempted: false, updated: false, count: 0 };
+    }
+    const userFilter = (!serviceKey && expectedUserId && /^[0-9a-f-]{36}$/i.test(expectedUserId))
+      ? `&user_id=eq.${encodeURIComponent(expectedUserId)}`
+      : '';
+    const selRes = await fetch(
+      `${sbUrl}/rest/v1/creations?select=id,user_id,metadata&or=${encodeURIComponent(orFilter)}${userFilter}&limit=20`,
+      { headers: { apikey: effectiveApiKey, Authorization: effectiveAuth } }
+    );
+    if (!selRes.ok) return { attempted: true, updated: false, count: 0, status: selRes.status };
+    const rows = await selRes.json().catch(() => []);
+    if (!Array.isArray(rows) || rows.length === 0) return { attempted: true, updated: false, count: 0 };
+    let updatedCount = 0;
+    for (const row of rows) {
+      const curMeta = (row.metadata && typeof row.metadata === 'object') ? { ...row.metadata } : {};
+      curMeta.archived = Boolean(archivedFlag);
+      curMeta.archivedAt = archivedFlag ? new Date().toISOString() : null;
+      if (archivedFlag) {
+        curMeta.isPublic = false;
+        curMeta.publishedToExplorer = false;
+      }
+      const patchRes = await fetch(
+        `${sbUrl}/rest/v1/creations?id=eq.${encodeURIComponent(row.id)}${userFilter}`,
+        {
+          method: 'PATCH',
+          headers: {
+            apikey: effectiveApiKey,
+            Authorization: effectiveAuth,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ metadata: curMeta }),
+        }
+      );
+      if (patchRes.ok) updatedCount++;
+    }
+    return { attempted: true, updated: updatedCount > 0, count: updatedCount };
+  } catch (err) {
+    return { attempted: true, updated: false, count: 0, error: err.message };
+  }
+}
+
+async function recordDeletedCreations(ids = [], userId = '', taskId = '') {
+  const cleanIds = Array.from(new Set((Array.isArray(ids) ? ids : [ids]).map(x => String(x || '').trim()).filter(Boolean)));
+  for (const cid of cleanIds) {
+    await query(
+      `INSERT INTO deleted_creations (id, user_id, task_id, deleted_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         user_id = COALESCE(NULLIF(EXCLUDED.user_id, ''), deleted_creations.user_id),
+         task_id = COALESCE(NULLIF(EXCLUDED.task_id, ''), deleted_creations.task_id),
+         deleted_at = NOW()`,
+      [cid.slice(0, 155), String(userId || '').slice(0, 115), String(taskId || cid).slice(0, 155)]
+    ).catch(() => {});
   }
 }
 
@@ -566,7 +655,7 @@ function registerR2StorageRoutes(targetApp) {
   targetApp.post('/api/storage/presign', async (req, res) => {
     try {
       if (!r2Storage.isR2Configured()) {
-        return res.status(503).json({ success: false, error: 'Stockage Cloudflare R2 non configuré.' });
+        return res.status(503).json({ success: false, error: 'Service de stockage temporairement indisponible.' });
       }
       const { category = 'audio', userId = 'anonymous', trackId = '', fileName = '', contentType = '' } = req.body || {};
       const signed = await r2Storage.createPresignedUploadUrl({
@@ -579,21 +668,21 @@ function registerR2StorageRoutes(targetApp) {
       });
       return res.json(signed);
     } catch (err) {
-      await logAdminIncidentToDb({ severity: 'error', source: 'r2-presign', title: 'Erreur URL présignée R2', message: err.message }).catch(() => {});
-      return res.status(500).json({ success: false, error: err.message });
+      await logAdminIncidentToDb({ severity: 'error', source: 'r2-presign', title: 'Erreur URL présignée', message: err.message }).catch(() => {});
+      return res.status(500).json({ success: false, error: 'Erreur lors de la préparation du téléversement.' });
     }
   });
 
-  // 2. Upload direct côté serveur (base64 / Data URL -> PutObject R2)
+  // 2. Upload direct côté serveur (base64 / Data URL -> PutObject)
   targetApp.post('/api/storage/upload', async (req, res) => {
     try {
       if (!r2Storage.isR2Configured()) {
-        return res.status(503).json({ success: false, error: 'Stockage Cloudflare R2 non configuré.' });
+        return res.status(503).json({ success: false, error: 'Service de stockage temporairement indisponible.' });
       }
       const { base64Data, dataUrl, category = 'audio', userId = 'anonymous', trackId = '', fileName = '', contentType = '' } = req.body || {};
       const payload = base64Data || dataUrl || '';
       if (!payload) {
-        return res.status(400).json({ success: false, error: 'base64Data ou dataUrl requis.' });
+        return res.status(400).json({ success: false, error: 'Fichier requis.' });
       }
       const uploaded = await r2Storage.uploadBase64ToR2({
         base64Data: payload,
@@ -605,20 +694,20 @@ function registerR2StorageRoutes(targetApp) {
       });
       return res.json(uploaded);
     } catch (err) {
-      await logAdminIncidentToDb({ severity: 'error', source: 'r2-upload', title: 'Erreur upload R2', message: err.message }).catch(() => {});
-      return res.status(500).json({ success: false, error: err.message });
+      await logAdminIncidentToDb({ severity: 'error', source: 'r2-upload', title: 'Erreur upload stockage', message: err.message }).catch(() => {});
+      return res.status(500).json({ success: false, error: 'Erreur lors du téléversement du fichier.' });
     }
   });
 
-  // 3. Miroir serveur d'un fichier audio/vidéo/pochette généré par l'IA directement dans Cloudflare R2
+  // 3. Miroir serveur d'un fichier audio/vidéo/pochette généré par l'IA
   targetApp.post('/api/storage/mirror', async (req, res) => {
     try {
       if (!r2Storage.isR2Configured()) {
-        return res.status(503).json({ success: false, error: 'Stockage Cloudflare R2 non configuré.' });
+        return res.status(503).json({ success: false, error: 'Service de stockage temporairement indisponible.' });
       }
       const { sourceUrl, category = 'audio', userId = 'anonymous', trackId = '', fileName = '' } = req.body || {};
       if (!sourceUrl) {
-        return res.status(400).json({ success: false, error: 'sourceUrl requis.' });
+        return res.status(400).json({ success: false, error: 'URL source requise.' });
       }
       const mirrored = await r2Storage.mirrorRemoteUrlToR2({
         sourceUrl,
@@ -629,8 +718,8 @@ function registerR2StorageRoutes(targetApp) {
       });
       return res.json(mirrored);
     } catch (err) {
-      await logAdminIncidentToDb({ severity: 'error', source: 'r2-mirror', title: 'Erreur miroir média R2', message: err.message }).catch(() => {});
-      return res.status(500).json({ success: false, error: err.message });
+      await logAdminIncidentToDb({ severity: 'error', source: 'r2-mirror', title: 'Erreur miroir média', message: err.message }).catch(() => {});
+      return res.status(500).json({ success: false, error: 'Erreur lors de la sauvegarde du média.' });
     }
   });
 
@@ -681,6 +770,136 @@ app.get('/api/health', async (_req, res) => {
   }
 });
 
+// ======================= SÉCURITÉ AUTHENTIFICATION (LIMITE 5 TENTATIVES, MOTS DE PASSE, ARGON2, CHIFFREMENT) =======================
+app.post('/api/auth/login-guard/check', async (req, res) => {
+  try {
+    await ensureDbReady().catch(() => {});
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const ip = security.getClientIp(req);
+    const status = await security.checkLoginRateLimit(query, { email, ip });
+    if (status.locked) {
+      res.setHeader('Retry-After', String(status.retryAfterSec));
+      return res.status(429).json({ success: false, ...status, error: status.message });
+    }
+    return res.json({ success: true, ...status });
+  } catch (err) {
+    return res.json({ success: true, allowed: true, locked: false, attempts: 0, remainingAttempts: security.MAX_LOGIN_ATTEMPTS, retryAfterSec: 0 });
+  }
+});
+
+app.post('/api/auth/login-guard/fail', async (req, res) => {
+  try {
+    await ensureDbReady().catch(() => {});
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const ip = security.getClientIp(req);
+    const status = await security.recordFailedLoginAttempt(query, { email, ip });
+    if (status.locked) {
+      res.setHeader('Retry-After', String(status.retryAfterSec));
+      return res.status(429).json({ success: false, ...status, error: status.message });
+    }
+    return res.json({ success: true, ...status });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: 'Erreur de vérification.' });
+  }
+});
+
+app.post('/api/auth/login-guard/reset', async (req, res) => {
+  try {
+    await ensureDbReady().catch(() => {});
+    const sbUser = await verifySupabaseJwt(req.headers.authorization);
+    const email = String((sbUser && sbUser.email) || req.body?.email || '').trim().toLowerCase();
+    const ip = security.getClientIp(req);
+    if (!email && !sbUser) return res.status(400).json({ success: false, error: 'E-mail requis.' });
+    await security.resetLoginRateLimit(query, { email, ip });
+    return res.json({ success: true, reset: true });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/auth/password/validate', (req, res) => {
+  const pwd = typeof req.body?.password === 'string' ? req.body.password : '';
+  const check = security.validatePasswordStrength(pwd);
+  if (!check.valid) {
+    return res.status(400).json({ success: false, valid: false, error: check.error });
+  }
+  return res.json({ success: true, valid: true });
+});
+
+app.post('/api/auth/password/hash-sync', async (req, res) => {
+  try {
+    await ensureDbReady();
+    const sbUser = await verifySupabaseJwt(req.headers.authorization);
+    if (!sbUser || !sbUser.id) {
+      return res.status(401).json({ success: false, error: 'Authentification requise.' });
+    }
+    const pwd = typeof req.body?.password === 'string' ? req.body.password : '';
+    const enforcePolicy = req.body?.enforcePolicy !== false;
+    if (!pwd) return res.status(400).json({ success: false, error: 'Mot de passe requis.' });
+    if (enforcePolicy) {
+      const check = security.validatePasswordStrength(pwd);
+      if (!check.valid) {
+        return res.status(400).json({ success: false, error: check.error });
+      }
+    }
+    const argonHash = await security.hashPasswordArgon2(pwd);
+    await query(
+      `UPDATE users SET password_hash = $1 WHERE id = $2 OR LOWER(email) = LOWER($3)`,
+      [argonHash, sbUser.id, sbUser.email || '']
+    );
+    return res.json({ success: true, algorithm: 'argon2id' });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: 'Erreur de sécurisation du mot de passe.' });
+  }
+});
+
+app.post('/api/users/avatar', async (req, res) => {
+  try {
+    await ensureDbReady();
+    const sbUser = await verifySupabaseJwt(req.headers.authorization);
+    const uid = String((sbUser && sbUser.id) || req.body?.userId || '').trim();
+    const avatarUrl = sanitizePersistableMediaUrl(req.body?.avatarUrl || req.body?.avatar_url || '');
+    if (!uid) return res.status(401).json({ success: false, error: 'Utilisateur requis.' });
+    if (!avatarUrl || !/^https?:\/\//i.test(avatarUrl)) {
+      return res.status(400).json({ success: false, error: 'URL de photo de profil invalide.' });
+    }
+    await query(`UPDATE users SET avatar_url = $1 WHERE id = $2`, [avatarUrl, uid]).catch(() => {});
+    await query(`UPDATE explorer_posts SET avatar_url = $1 WHERE user_id = $2`, [avatarUrl, uid]).catch(() => {});
+    return res.json({ success: true, userId: uid, avatarUrl });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/withdrawals', async (req, res) => {
+  try {
+    await ensureDbReady();
+    const sbUser = await verifySupabaseJwt(req.headers.authorization);
+    const b = req.body || {};
+    const uid = String((sbUser && sbUser.id) || b.userId || '').trim();
+    if (!uid) return res.status(401).json({ success: false, error: 'Authentification requise.' });
+    const id = String(b.id || `W-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`).slice(0, 115);
+    const encryptedMethod = security.encryptSensitive(String(b.method || b.accountDetail || '').slice(0, 500));
+    await query(
+      `INSERT INTO withdrawals (id, user_id, user_name, country, credits_converted, amount_usd, amount_local, method, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'En attente')`,
+      [
+        id,
+        uid,
+        String(b.userName || b.user || 'Créateur Nzembo').slice(0, 145),
+        String(b.country || 'International').slice(0, 75),
+        Math.max(0, parseInt(b.creditsConverted, 10) || 0),
+        Math.max(0, Number(b.amountUSD) || 0),
+        String(b.amountLocal || '').slice(0, 95),
+        encryptedMethod,
+      ]
+    );
+    return res.json({ success: true, id, encrypted: true });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // Authentification / Synchronisation utilisateur vers Neon PostgreSQL (solde initial STRICTEMENT = 0)
 app.post('/api/auth/login', async (req, res) => {
   try {
@@ -724,6 +943,7 @@ app.post('/api/users/sync', async (req, res) => {
 
     const isNewSignup = Boolean(body.isNewSignup);
     const name = String(body.name || sbUser?.user_metadata?.full_name || sbUser?.user_metadata?.name || email.split('@')[0]).trim();
+    const incomingAvatar = sanitizePersistableMediaUrl(body.avatar_url || body.avatarUrl || sbUser?.user_metadata?.avatar_url || '');
     let refCode = String(body.referral_code || sbUser?.user_metadata?.referral_code || '').trim().toUpperCase();
     if (!refCode || refCode === 'NZ-84920') {
       refCode = 'NZ-' + uid.replace(/-/g, '').slice(0, 8).toUpperCase();
@@ -759,8 +979,8 @@ app.post('/api/users/sync', async (req, res) => {
         ? String(row.referral_code).trim().toUpperCase()
         : refCode;
       const upd = await query(
-        `UPDATE users SET id = $1, name = COALESCE(NULLIF($2, ''), name), email = $3, referral_code = $5, referred_by = COALESCE(NULLIF(referred_by, ''), $6) WHERE id = $4 RETURNING *`,
-        [uid, name, email, row.id, existingRef, referredBy]
+        `UPDATE users SET id = $1, name = COALESCE(NULLIF($2, ''), name), email = $3, referral_code = $5, referred_by = COALESCE(NULLIF(referred_by, ''), $6), avatar_url = COALESCE(NULLIF($7, ''), avatar_url) WHERE id = $4 RETURNING *`,
+        [uid, name, email, row.id, existingRef, referredBy, incomingAvatar]
       );
       savedUser = upd.rows[0];
     } else {
@@ -776,17 +996,22 @@ app.post('/api/users/sync', async (req, res) => {
       }
 
       const ins = await query(
-        `INSERT INTO users (id, name, email, credits, country, referral_code, referred_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+        `INSERT INTO users (id, name, email, credits, country, referral_code, referred_by, avatar_url)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (id) DO UPDATE SET
            email = EXCLUDED.email,
            name = EXCLUDED.name,
            referral_code = COALESCE(NULLIF(users.referral_code, ''), EXCLUDED.referral_code),
-           referred_by = COALESCE(NULLIF(users.referred_by, ''), EXCLUDED.referred_by)
+           referred_by = COALESCE(NULLIF(users.referred_by, ''), EXCLUDED.referred_by),
+           avatar_url = COALESCE(NULLIF(EXCLUDED.avatar_url, ''), users.avatar_url)
          RETURNING *`,
-        [uid, name, email, initialCredits, body.country || 'RD Congo', refCode, referredBy]
+        [uid, name, email, initialCredits, body.country || 'RD Congo', refCode, referredBy, incomingAvatar]
       );
       savedUser = ins.rows[0];
+    }
+    if (savedUser) {
+      delete savedUser.password_hash;
+      delete savedUser.encrypted_meta;
     }
 
     const effectiveRefCode = String((savedUser && savedUser.referral_code) || refCode || '').trim().toUpperCase();
@@ -988,7 +1213,7 @@ app.post('/api/songs', async (req, res) => {
   }
 });
 
-// Suppression définitive d'une création dans Supabase, Neon PostgreSQL, Explorer associé + fichiers médias Cloudflare R2
+// Suppression définitive d'une création (avec repli d'archivage automatique si suppression directe bloquée)
 app.delete('/api/songs/:id', async (req, res) => {
   try {
     await ensureDbReady();
@@ -1001,6 +1226,8 @@ app.delete('/api/songs/:id', async (req, res) => {
     const extraMediaUrls = Array.isArray(req.body?.mediaUrls) ? req.body.mediaUrls : [];
     const relatedIds = Array.isArray(req.body?.relatedIds) ? req.body.relatedIds : [];
     const taskIdParam = String(req.body?.taskId || req.query?.taskId || '').trim();
+    const archiveOnly = req.query.archive === '1' || Boolean(req.body?.archiveOnly);
+    const forcePermanent = req.query.force === '1' || Boolean(req.body?.force);
 
     const candidateIdSet = new Set([id]);
     if (taskIdParam) candidateIdSet.add(taskIdParam);
@@ -1036,31 +1263,110 @@ app.delete('/api/songs/:id', async (req, res) => {
     preCollectedUrls.push(...(sbPre.urls || []));
 
     const allIds = Array.from(candidateIdSet);
+    const ownerUid = (sbUser && sbUser.id) || reqUserId || preCollectedOwners[0] || '';
 
-    // 1. Supprimer les enregistrements en base (Neon songs + explorer_posts + Supabase creations)
-    const delSongsRes = await query('DELETE FROM songs WHERE id = ANY($1::text[]) OR task_id = ANY($1::text[])', [allIds]);
-    const delExpRes = await query('DELETE FROM explorer_posts WHERE id = ANY($1::text[]) OR original_song_id = ANY($1::text[])', [allIds]);
-    const sbDelRes = await deleteSupabaseCreationsRows(allIds, authHeader, sbUser ? sbUser.id : reqUserId);
+    // Mode archivage explicite : masquer immédiatement de la vue active tout en conservant pour suppression manuelle
+    if (archiveOnly) {
+      await query(
+        `UPDATE songs
+         SET archived = TRUE, archived_at = NOW(), updated_at = CURRENT_TIMESTAMP,
+             metadata = (COALESCE(metadata, '{}'::jsonb) || '{"archived":true,"isPublic":false,"publishedToExplorer":false}'::jsonb)
+         WHERE id = ANY($1::text[]) OR task_id = ANY($1::text[])`,
+        [allIds]
+      );
+      await query('DELETE FROM explorer_posts WHERE id = ANY($1::text[]) OR original_song_id = ANY($1::text[])', [allIds]);
+      await archiveSupabaseCreationsRows(allIds, authHeader, ownerUid, true);
+      return res.json({ success: true, id, allIds, archived: true, permanent: false });
+    }
 
-    // 2. Purger tous les fichiers médias associés (audio, vidéo, pochette, etc.) dans Cloudflare R2
+    // 1. Tenter la suppression dans Supabase et Cloudflare R2
+    const sbDelRes = await deleteSupabaseCreationsRows(allIds, authHeader, ownerUid);
     const r2Cleanup = await purgeCreationMediaFromR2(allIds, {
       extraMediaUrls,
-      reqUserId,
+      reqUserId: ownerUid,
       authHeader,
       preCollectedUrls,
       preCollectedOwners,
     }).catch((err) => ({ deletedKeys: [], errors: [err.message] }));
 
+    const hadSbRows = (sbPre.matchedIds || []).length > 0;
+    const sbDeleteBlocked = hadSbRows && (!sbDelRes.deleted || (sbDelRes.attempted && sbDelRes.status >= 400));
+    const r2Blocked = Array.isArray(r2Cleanup.errors) && r2Cleanup.errors.length > 0;
+
+    // Si la suppression directe complète a été bloquée (et non forcée manuellement), basculer en statut archivé
+    if ((sbDeleteBlocked || r2Blocked) && !forcePermanent) {
+      await query(
+        `UPDATE songs
+         SET archived = TRUE, archived_at = NOW(), updated_at = CURRENT_TIMESTAMP,
+             metadata = (COALESCE(metadata, '{}'::jsonb) || '{"archived":true,"isPublic":false,"publishedToExplorer":false}'::jsonb)
+         WHERE id = ANY($1::text[]) OR task_id = ANY($1::text[])`,
+        [allIds]
+      ).catch(() => {});
+      await query('DELETE FROM explorer_posts WHERE id = ANY($1::text[]) OR original_song_id = ANY($1::text[])', [allIds]).catch(() => {});
+      await archiveSupabaseCreationsRows(allIds, authHeader, ownerUid, true).catch(() => {});
+      return res.json({
+        success: true,
+        id,
+        allIds,
+        archived: true,
+        archivedFallback: true,
+        permanent: false,
+        deletedR2Keys: r2Cleanup.deletedKeys || [],
+      });
+    }
+
+    // 2. Suppression définitive en base Neon + Explorer + marqueur tombstone pour empêcher toute réapparition
+    const delSongsRes = await query('DELETE FROM songs WHERE id = ANY($1::text[]) OR task_id = ANY($1::text[])', [allIds]);
+    const delExpRes = await query('DELETE FROM explorer_posts WHERE id = ANY($1::text[]) OR original_song_id = ANY($1::text[])', [allIds]);
+    if (hadSbRows && !sbDelRes.deleted) {
+      await archiveSupabaseCreationsRows(allIds, authHeader, ownerUid, true).catch(() => {});
+    }
+    await recordDeletedCreations(allIds, ownerUid, taskIdParam || id);
+
     return res.json({
       success: true,
       id,
       allIds,
+      archived: false,
+      permanent: true,
       deletedNeonSongs: delSongsRes.rowCount || 0,
       deletedExplorerPosts: delExpRes.rowCount || 0,
       deletedSupabase: sbDelRes,
       deletedR2Keys: r2Cleanup.deletedKeys || [],
       r2Errors: r2Cleanup.errors || [],
     });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Archivage manuel d'une création (masquée de la vue active, supprimable manuellement dans Archives ou Admin)
+app.post('/api/songs/:id/archive', async (req, res) => {
+  try {
+    await ensureDbReady();
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ success: false, error: 'id requis.' });
+    const authHeader = req.headers.authorization || '';
+    const sbUser = await verifySupabaseJwt(authHeader);
+    const ownerUid = String((sbUser && sbUser.id) || req.body?.userId || '').trim();
+    const archivedFlag = req.body?.archived !== false;
+    const allIds = Array.from(new Set([id, String(req.body?.taskId || '').trim()].filter(Boolean)));
+
+    await query(
+      `UPDATE songs
+       SET archived = $2,
+           archived_at = CASE WHEN $2 THEN NOW() ELSE NULL END,
+           updated_at = CURRENT_TIMESTAMP,
+           metadata = (COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('archived', $2::boolean))
+       WHERE (id = ANY($1::text[]) OR task_id = ANY($1::text[]))
+         AND ($3 = '' OR user_id = $3)`,
+      [allIds, archivedFlag, ownerUid]
+    );
+    if (archivedFlag) {
+      await query('DELETE FROM explorer_posts WHERE id = ANY($1::text[]) OR original_song_id = ANY($1::text[])', [allIds]).catch(() => {});
+    }
+    await archiveSupabaseCreationsRows(allIds, authHeader, ownerUid, archivedFlag).catch(() => {});
+    return res.json({ success: true, id, archived: archivedFlag });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -1256,18 +1562,43 @@ app.get('/api/songs/user/:userId', async (req, res) => {
     await ensureDbReady();
     const { userId } = req.params;
     if (!userId || userId === 'null' || userId === 'undefined') {
-      return res.json({ songs: [] });
+      return res.json({ songs: [], deletedIds: [] });
     }
-    const r = await query(
-      `SELECT *, COALESCE(NULLIF(cover_url, ''), album_cover) AS resolved_cover FROM songs WHERE user_id = $1 ORDER BY created_at DESC`,
-      [userId]
-    );
-    const songs = (r.rows || []).map((row) => ({
-      ...row,
-      cover_url: row.resolved_cover || row.cover_url || row.album_cover || '',
-      album_cover: row.resolved_cover || row.album_cover || row.cover_url || ''
-    }));
-    return res.json({ songs });
+    const includeArchived = req.query.includeArchived === '1' || req.query.includeArchived === 'true';
+    const onlyArchived = req.query.onlyArchived === '1' || req.query.onlyArchived === 'true';
+    const archiveClause = onlyArchived
+      ? 'AND (archived = TRUE OR COALESCE((metadata->>\'archived\')::boolean, FALSE) = TRUE)'
+      : (includeArchived ? '' : 'AND (archived IS NULL OR archived = FALSE) AND COALESCE((metadata->>\'archived\')::boolean, FALSE) = FALSE');
+
+    const [r, delRes] = await Promise.all([
+      query(
+        `SELECT *, COALESCE(NULLIF(cover_url, ''), album_cover) AS resolved_cover
+         FROM songs
+         WHERE user_id = $1 ${archiveClause}
+         ORDER BY created_at DESC`,
+        [userId]
+      ),
+      query(
+        `SELECT id, task_id FROM deleted_creations WHERE user_id = $1 OR user_id = '' ORDER BY deleted_at DESC LIMIT 500`,
+        [userId]
+      ).catch(() => ({ rows: [] })),
+    ]);
+
+    const deletedIdSet = new Set();
+    for (const d of (delRes.rows || [])) {
+      if (d.id) deletedIdSet.add(String(d.id));
+      if (d.task_id) deletedIdSet.add(String(d.task_id));
+    }
+
+    const songs = (r.rows || [])
+      .filter((row) => !deletedIdSet.has(String(row.id)) && (!row.task_id || !deletedIdSet.has(String(row.task_id))))
+      .map((row) => ({
+        ...row,
+        archived: Boolean(row.archived || (row.metadata && row.metadata.archived)),
+        cover_url: row.resolved_cover || row.cover_url || row.album_cover || '',
+        album_cover: row.resolved_cover || row.album_cover || row.cover_url || ''
+      }));
+    return res.json({ songs, deletedIds: Array.from(deletedIdSet) });
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
@@ -1277,12 +1608,19 @@ app.get('/api/songs/user/:userId', async (req, res) => {
 app.get('/api/explorer', async (_req, res) => {
   try {
     await ensureDbReady();
-    const r = await query('SELECT * FROM explorer_posts ORDER BY created_at DESC LIMIT 200');
+    const r = await query(
+      `SELECT ep.*, COALESCE(NULLIF(ep.avatar_url, ''), u.avatar_url, '') AS resolved_avatar_url
+       FROM explorer_posts ep
+       LEFT JOIN users u ON u.id = ep.user_id
+       ORDER BY ep.created_at DESC
+       LIMIT 200`
+    );
     const posts = (r.rows || []).map((row) => ({
       id: row.id,
       originalSongId: row.original_song_id || row.id,
       userId: row.user_id,
       artist: row.artist || 'Artiste Nzembo',
+      avatarUrl: row.resolved_avatar_url || row.avatar_url || '',
       title: row.title || 'Création Nzembo',
       style: row.style || '',
       styleKey: row.style_key || 'afrobeat',
@@ -1313,23 +1651,35 @@ app.post('/api/explorer', async (req, res) => {
     const postId = String(p.id || ('exp_' + Date.now() + '_' + crypto.randomBytes(2).toString('hex')));
     const origId = String(p.originalSongId || p.original_song_id || postId);
 
+    let resolvedAvatar = sanitizePersistableMediaUrl(p.avatarUrl || p.avatar_url || '');
+    if (!resolvedAvatar && userId && userId !== 'user') {
+      const uAv = await query(`SELECT avatar_url FROM users WHERE id = $1 LIMIT 1`, [userId]).catch(() => ({ rows: [] }));
+      if (uAv.rows && uAv.rows[0] && uAv.rows[0].avatar_url) {
+        resolvedAvatar = String(uAv.rows[0].avatar_url).trim();
+      }
+    }
+
     const existing = await query(
       `SELECT * FROM explorer_posts WHERE id = $1 OR (original_song_id = $2 AND user_id = $3) LIMIT 1`,
       [postId, origId, userId]
     );
     if (existing.rows.length > 0) {
-      return res.json({ success: true, alreadyPublished: true, id: existing.rows[0].id, post: existing.rows[0] });
+      if (resolvedAvatar && !existing.rows[0].avatar_url) {
+        await query(`UPDATE explorer_posts SET avatar_url = $1 WHERE id = $2`, [resolvedAvatar, existing.rows[0].id]).catch(() => {});
+      }
+      return res.json({ success: true, alreadyPublished: true, id: existing.rows[0].id, post: { ...existing.rows[0], avatar_url: resolvedAvatar || existing.rows[0].avatar_url || '' } });
     }
 
     const r = await query(
-      `INSERT INTO explorer_posts (id, original_song_id, user_id, artist, title, style, style_key, occasion, tool_category, audio_url, video_url, cover_url, likes, listens)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+      `INSERT INTO explorer_posts (id, original_song_id, user_id, artist, avatar_url, title, style, style_key, occasion, tool_category, audio_url, video_url, cover_url, likes, listens)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
        RETURNING *`,
       [
         postId,
         origId,
         userId,
         String(p.artist || 'Artiste Nzembo').slice(0, 150),
+        resolvedAvatar,
         title.slice(0, 255),
         String(p.style || '').slice(0, 100),
         String(p.styleKey || p.style_key || 'afrobeat').slice(0, 80),
@@ -1558,26 +1908,42 @@ app.get('/api/notifications', async (req, res) => {
     await ensureDbReady();
     const sbUser = await verifySupabaseJwt(req.headers.authorization);
     const userId = String((sbUser && sbUser.id) || req.query.userId || '').trim() || 'guest';
+    const onlyArchived = req.query.archived === '1' || req.query.onlyArchived === '1';
+    const includeArchived = req.query.includeArchived === '1';
+    const archiveClause = onlyArchived
+      ? 'AND archived = TRUE'
+      : (includeArchived ? '' : 'AND (archived IS NULL OR archived = FALSE)');
+
     const r = await query(
       `SELECT * FROM user_notifications
        WHERE (is_error IS NULL OR is_error = FALSE)
          AND COALESCE(LOWER(category), '') <> 'error'
-         AND (target = 'all' OR target = $1 OR user_id = $1)
+         AND (target IN ('all', 'active', 'creators') OR target = $1 OR user_id = $1)
          AND NOT (COALESCE(deleted_by, '[]'::jsonb) ? $1)
+         ${archiveClause}
        ORDER BY created_at DESC LIMIT 80`,
       [userId]
     );
-    // Déduplication défensive par dedupe_key ou signature (titre + contenu)
+    // Déduplication défensive par dedupe_key ou signature (titre + contenu) + nettoyage des noms de prestataires
     const seenKeys = new Set();
     const uniqueRows = [];
     for (const row of (r.rows || [])) {
       if (!row) continue;
+      const cleanTitle = security.sanitizeUserNotificationText(row.title, 'Notification');
+      const cleanSubject = security.sanitizeUserNotificationText(row.subject, '');
+      const cleanContent = security.sanitizeUserNotificationText(row.content, cleanTitle);
       const sig = (row.dedupe_key && String(row.dedupe_key).trim())
         ? `k:${String(row.dedupe_key).trim()}`
-        : `tc:${String(row.title || '').trim().toLowerCase()}|${String(row.content || '').trim().toLowerCase()}`;
+        : `tc:${cleanTitle.toLowerCase()}|${cleanContent.toLowerCase()}`;
       if (seenKeys.has(sig)) continue;
       seenKeys.add(sig);
-      uniqueRows.push(row);
+      uniqueRows.push({
+        ...row,
+        title: cleanTitle,
+        subject: cleanSubject,
+        content: cleanContent,
+        archived: Boolean(row.archived),
+      });
     }
     return res.json({ success: true, notifications: uniqueRows });
   } catch (err) {
@@ -1605,9 +1971,10 @@ app.post('/api/notifications', async (req, res) => {
     }
 
     const uid = String((sbUser && sbUser.id) || userId || 'guest').trim();
-    const cleanTitle = String(title || 'Notification Nzembo').trim().slice(0, 250);
-    const cleanSubject = String(subject || '').trim().slice(0, 250);
-    const cleanContent = String(content || cleanTitle).trim();
+    const cleanTitle = security.sanitizeUserNotificationText(title, 'Notification Nzembo').slice(0, 250);
+    const cleanSubject = security.sanitizeUserNotificationText(subject, '').slice(0, 250);
+    const cleanContent = security.sanitizeUserNotificationText(content, cleanTitle);
+    const cleanCatLabel = security.sanitizeUserNotificationText(categoryLabel, 'Notification').slice(0, 75);
     const finalDedupeKey = buildNotificationDedupeKey({
       dedupeKey,
       userId: uid,
@@ -1644,7 +2011,7 @@ app.post('/api/notifications', async (req, res) => {
        VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, FALSE, $9)
        ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL AND dedupe_key <> '' DO NOTHING
        RETURNING *`,
-      [id, uid, category, categoryLabel, colBadge, cleanTitle, cleanSubject, cleanContent, finalDedupeKey]
+      [id, uid, category, cleanCatLabel, colBadge, cleanTitle, cleanSubject, cleanContent, finalDedupeKey]
     );
 
     if (!ins.rows || ins.rows.length === 0) {
@@ -1673,7 +2040,7 @@ app.post('/api/notifications', async (req, res) => {
   }
 });
 
-// Suppression définitive d'une notification individuelle en base de données
+// Suppression définitive (ou archivage de secours) d'une notification individuelle en base de données
 app.delete('/api/notifications/:id', async (req, res) => {
   try {
     await ensureDbReady();
@@ -1681,21 +2048,30 @@ app.delete('/api/notifications/:id', async (req, res) => {
     const uid = String((sbUser && sbUser.id) || req.body?.userId || req.query?.userId || '').trim();
     const notifId = String(req.params.id || '').trim();
     const dedupeKey = String(req.body?.dedupeKey || req.query?.dedupeKey || '').trim();
-    if (!notifId && !dedupeKey) {
+    const matchTitle = String(req.body?.title || req.query?.title || '').trim();
+    const matchContent = String(req.body?.content || req.query?.content || '').trim();
+    const archiveOnly = req.query.archive === '1' || Boolean(req.body?.archiveOnly);
+    if (!notifId && !dedupeKey && !matchTitle) {
       return res.status(400).json({ success: false, error: 'Identifiant de notification requis.' });
     }
 
     const found = await query(
       `SELECT id, user_id, target, dedupe_key FROM user_notifications
-       WHERE id = $1 OR ($2 <> '' AND user_id = $3 AND dedupe_key = $2)
-       LIMIT 5`,
-      [notifId, dedupeKey, uid || 'guest']
+       WHERE id = $1
+          OR ($2 <> '' AND dedupe_key = $2 AND (user_id = $3 OR target = $3 OR target IN ('all','active','creators')))
+          OR ($4 <> '' AND $5 <> '' AND (user_id = $3 OR target = $3) AND LOWER(TRIM(title)) = LOWER(TRIM($4)) AND LOWER(TRIM(content)) = LOWER(TRIM($5)))
+       LIMIT 10`,
+      [notifId, dedupeKey, uid || 'guest', matchTitle, matchContent]
     );
 
+    const BROADCAST_TARGETS = new Set(['all', 'active', 'creators']);
     let deletedPersonal = 0;
     let hiddenBroadcast = 0;
+    let archivedCount = 0;
+
     for (const row of (found.rows || [])) {
-      if (String(row.target || '') === 'all') {
+      const isBroadcast = BROADCAST_TARGETS.has(String(row.target || '')) || BROADCAST_TARGETS.has(String(row.user_id || ''));
+      if (isBroadcast) {
         if (uid) {
           await query(
             `UPDATE user_notifications
@@ -1708,12 +2084,25 @@ app.delete('/api/notifications/:id', async (req, res) => {
             [row.id, uid]
           );
           hiddenBroadcast++;
+        } else {
+          await query(`UPDATE user_notifications SET archived = TRUE, archived_at = NOW() WHERE id = $1`, [row.id]);
+          archivedCount++;
+        }
+      } else if (archiveOnly) {
+        if (!uid || String(row.user_id) === uid || String(row.target) === uid || String(row.user_id) === 'guest') {
+          await query(`UPDATE user_notifications SET archived = TRUE, archived_at = NOW() WHERE id = $1`, [row.id]);
+          archivedCount++;
         }
       } else {
         // Notification personnelle : vérifier propriétaire si uid disponible puis supprimer définitivement
         if (!uid || String(row.user_id) === uid || String(row.target) === uid || String(row.user_id) === 'guest') {
           const d = await query('DELETE FROM user_notifications WHERE id = $1', [row.id]);
-          deletedPersonal += d.rowCount || 0;
+          if (d.rowCount > 0) {
+            deletedPersonal += d.rowCount;
+          } else {
+            await query(`UPDATE user_notifications SET archived = TRUE, archived_at = NOW() WHERE id = $1`, [row.id]).catch(() => {});
+            archivedCount++;
+          }
         }
       }
     }
@@ -1723,8 +2112,31 @@ app.delete('/api/notifications/:id', async (req, res) => {
       id: notifId,
       deletedPersonal,
       hiddenBroadcast,
-      permanent: true,
+      archivedCount,
+      archived: archivedCount > 0 && deletedPersonal === 0 && hiddenBroadcast === 0,
+      permanent: !archiveOnly && (deletedPersonal > 0 || hiddenBroadcast > 0),
     });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Archivage manuel d'une notification (masquée de la boîte active, supprimable manuellement dans Archives ou Admin)
+app.post('/api/notifications/:id/archive', async (req, res) => {
+  try {
+    await ensureDbReady();
+    const sbUser = await verifySupabaseJwt(req.headers.authorization);
+    const uid = String((sbUser && sbUser.id) || req.body?.userId || '').trim();
+    const notifId = String(req.params.id || '').trim();
+    const archivedFlag = req.body?.archived !== false;
+    if (!notifId) return res.status(400).json({ success: false, error: 'id requis.' });
+    await query(
+      `UPDATE user_notifications
+       SET archived = $2, archived_at = CASE WHEN $2 THEN NOW() ELSE NULL END
+       WHERE id = $1 AND ($3 = '' OR user_id = $3 OR target = $3 OR user_id = 'guest')`,
+      [notifId, archivedFlag, uid]
+    );
+    return res.json({ success: true, id: notifId, archived: archivedFlag });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -1743,14 +2155,14 @@ app.delete('/api/notifications', async (req, res) => {
     const delRes = await query(
       `DELETE FROM user_notifications
        WHERE (user_id = $1 OR target = $1)
-         AND COALESCE(target, '') <> 'all'`,
+         AND COALESCE(target, '') NOT IN ('all', 'active', 'creators')`,
       [uid]
     );
 
     const hideRes = await query(
       `UPDATE user_notifications
        SET deleted_by = COALESCE(deleted_by, '[]'::jsonb) || to_jsonb($1::text)
-       WHERE target = 'all'
+       WHERE target IN ('all', 'active', 'creators')
          AND NOT (COALESCE(deleted_by, '[]'::jsonb) ? $1)`,
       [uid]
     );
@@ -1837,7 +2249,7 @@ app.post('/api/auth/otp/send', async (req, res) => {
     }
 
     const code = String(crypto.randomInt(100000, 999999));
-    const codeHash = crypto.createHash('sha256').update(`${email}:${code}`).digest('hex');
+    const codeHash = await security.hashPasswordArgon2(`${email}:${code}`);
     const id = `otp_${crypto.randomUUID()}`;
     await query(`DELETE FROM otp_codes WHERE LOWER(email) = LOWER($1) AND purpose = $2`, [email, purpose]);
     await query(
@@ -1879,8 +2291,14 @@ app.post('/api/auth/otp/verify', async (req, res) => {
       return res.status(429).json({ success: false, error: 'Trop de tentatives. Demande un nouveau code.' });
     }
 
-    const expectedHash = crypto.createHash('sha256').update(`${email}:${code}`).digest('hex');
-    if (expectedHash !== row.code_hash) {
+    let codeValid = false;
+    if (String(row.code_hash || '').startsWith('$argon2') || String(row.code_hash || '').startsWith('$scrypt$')) {
+      codeValid = await security.verifyPasswordArgon2(`${email}:${code}`, row.code_hash);
+    } else {
+      const expectedHash = crypto.createHash('sha256').update(`${email}:${code}`).digest('hex');
+      codeValid = expectedHash === row.code_hash;
+    }
+    if (!codeValid) {
       await query(`UPDATE otp_codes SET attempts = attempts + 1 WHERE id = $1`, [row.id]);
       return res.status(400).json({ success: false, error: 'Code incorrect. Vérifie les 6 chiffres reçus.' });
     }
@@ -1993,9 +2411,9 @@ app.get('/api/admin/auth/me', requireAdminAuth(), async (req, res) => {
 app.get('/api/admin/overview', requireAdminAuth('overview'), async (req, res) => {
   try {
     await ensureDbReady();
-    const [uRes, sRes, txRes, payRes, wRes, promoRes, collabRes, visRes, incRes] = await Promise.all([
-      query('SELECT id, name, email, credits, role, country, referral_code, referred_by, created_at FROM users ORDER BY created_at DESC'),
-      query('SELECT * FROM songs ORDER BY created_at DESC LIMIT 200'),
+    const [uRes, sRes, txRes, payRes, wRes, promoRes, collabRes, visRes, incRes, delRes, notifRes] = await Promise.all([
+      query('SELECT id, name, email, credits, role, country, referral_code, referred_by, avatar_url, created_at FROM users ORDER BY created_at DESC'),
+      query('SELECT * FROM songs ORDER BY created_at DESC LIMIT 300'),
       query('SELECT * FROM transactions ORDER BY created_at DESC LIMIT 200'),
       query('SELECT * FROM payment_transactions ORDER BY created_at DESC LIMIT 200'),
       query('SELECT * FROM withdrawals ORDER BY created_at DESC LIMIT 100'),
@@ -2003,7 +2421,15 @@ app.get('/api/admin/overview', requireAdminAuth('overview'), async (req, res) =>
       query('SELECT id, supabase_user_id, email, name, role, permissions, status, invited_by, created_at FROM admin_collaborators ORDER BY created_at ASC'),
       query('SELECT * FROM visit_events ORDER BY created_at DESC LIMIT 1000'),
       query('SELECT * FROM admin_incidents ORDER BY created_at DESC LIMIT 150').catch(() => ({ rows: [] })),
+      query('SELECT id, task_id FROM deleted_creations ORDER BY deleted_at DESC LIMIT 1000').catch(() => ({ rows: [] })),
+      query('SELECT id, user_id, target, category, category_label, title, subject, content, archived, archived_at, created_at FROM user_notifications ORDER BY created_at DESC LIMIT 150').catch(() => ({ rows: [] })),
     ]);
+
+    const deletedCreationIdSet = new Set();
+    for (const d of (delRes.rows || [])) {
+      if (d.id) deletedCreationIdSet.add(String(d.id));
+      if (d.task_id) deletedCreationIdSet.add(String(d.task_id));
+    }
 
     // Lire également les profils et créations existants dans Supabase
     const { url: sbUrl, anonKey: sbKey } = getSupabaseEnv();
@@ -2024,13 +2450,16 @@ app.get('/api/admin/overview', requireAdminAuth('overview'), async (req, res) =>
     const songCountByUser = new Map();
     const spentByUser = new Map();
 
-    // Compter créations fusionnées
+    // Compter créations fusionnées (en ignorant les éléments définitivement supprimés)
     const songMap = new Map();
     for (const s of (sbCreations || [])) {
+      if (deletedCreationIdSet.has(String(s.id || '')) || (s.task_id && deletedCreationIdSet.has(String(s.task_id)))) continue;
       const sid = String(s.task_id || s.id);
-      if (s.user_id) songCountByUser.set(s.user_id, (songCountByUser.get(s.user_id) || 0) + 1);
+      const isArch = Boolean((s.metadata && s.metadata.archived) || s.archived);
+      if (s.user_id && !isArch) songCountByUser.set(s.user_id, (songCountByUser.get(s.user_id) || 0) + 1);
       songMap.set(sid, {
         id: s.id,
+        taskId: s.task_id || s.id,
         userId: s.user_id || '',
         title: s.title || 'Création Studio',
         style: s.style || '',
@@ -2041,15 +2470,19 @@ app.get('/api/admin/overview', requireAdminAuth('overview'), async (req, res) =>
         videoUrl: s.video_url || '',
         albumCover: s.album_cover || s.cover_url || '',
         status: s.status || (s.is_processing ? 'processing' : 'completed'),
+        archived: isArch,
         createdAt: s.created_at,
       });
     }
     for (const s of (sRes.rows || [])) {
+      if (deletedCreationIdSet.has(String(s.id || '')) || (s.task_id && deletedCreationIdSet.has(String(s.task_id)))) continue;
       const sid = String(s.task_id || s.id);
+      const isArch = Boolean(s.archived || (s.metadata && s.metadata.archived));
       if (!songMap.has(sid)) {
-        if (s.user_id) songCountByUser.set(s.user_id, (songCountByUser.get(s.user_id) || 0) + 1);
+        if (s.user_id && !isArch) songCountByUser.set(s.user_id, (songCountByUser.get(s.user_id) || 0) + 1);
         songMap.set(sid, {
           id: s.id,
+          taskId: s.task_id || s.id,
           userId: s.user_id || '',
           title: s.title || 'Création Studio',
           style: s.style || '',
@@ -2058,10 +2491,13 @@ app.get('/api/admin/overview', requireAdminAuth('overview'), async (req, res) =>
           toolCategory: s.tool_category || 'generation',
           audioUrl: s.audio_url || '',
           videoUrl: s.video_url || '',
-          albumCover: s.cover_url || '',
+          albumCover: s.cover_url || s.album_cover || '',
           status: s.status || 'completed',
+          archived: isArch,
           createdAt: s.created_at,
         });
+      } else if (isArch) {
+        songMap.get(sid).archived = true;
       }
     }
 
@@ -2186,19 +2622,26 @@ app.get('/api/admin/overview', requireAdminAuth('overview'), async (req, res) =>
       geography: countGroup(visits, (v) => v.country || 'International'),
     };
 
+    const decryptedWithdrawals = (wRes.rows || []).map((w) => ({
+      ...w,
+      method: security.decryptSensitive(w.method),
+    }));
+
     return res.json({
       success: true,
       stats: {
         totalUsers: users.length,
-        totalSongs: songs.length,
+        totalSongs: songs.filter(s => !s.archived).length,
+        archivedSongs: songs.filter(s => s.archived).length,
         creditsSold,
         grossRevenueUSD,
         grossRevenueCDF,
       },
       users: req.adminUser.permissions.users || req.adminUser.role === 'super_admin' ? users : [],
       songs: req.adminUser.permissions.songs || req.adminUser.role === 'super_admin' ? songs : [],
+      notifications: req.adminUser.permissions.messages || req.adminUser.role === 'super_admin' ? (notifRes.rows || []) : [],
       transactions: req.adminUser.permissions.finances || req.adminUser.role === 'super_admin' ? txList : [],
-      withdrawals: wRes.rows || [],
+      withdrawals: decryptedWithdrawals,
       promos: promoRes.rows || [],
       collaborators: collabRes.rows || [],
       incidents: incRes.rows || [],
@@ -2250,15 +2693,28 @@ app.post('/api/admin/users/credit', requireAdminAuth('users'), async (req, res) 
       }).catch(() => {});
     }
 
+    const creditNotif = num > 0
+      ? security.buildCreditAddedNotification()
+      : {
+          category: 'info',
+          categoryLabel: 'Crédits',
+          badgeColor: 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300',
+          title: 'Solde mis à jour',
+          subject: '',
+          content: 'Votre solde de crédits a été mis à jour.',
+        };
     await query(
       `INSERT INTO user_notifications (id, user_id, target, category, category_label, badge_color, title, subject, content, is_error)
-       VALUES ($1, $2, $2, 'info', 'Crédits Admin', 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300', $3, $4, $5, FALSE)`,
+       VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, FALSE)`,
       [
         `notif_adm_${Date.now()}`,
         dbUserId,
-        num > 0 ? 'Crédits ajoutés par l\'équipe Nzembo' : 'Ajustement de crédits',
-        `${num > 0 ? '+' : ''}${num} crédits (solde : ${newBalance})`,
-        `L'administration Nzembo a mis à jour ton solde (${num > 0 ? '+' : ''}${num} crédits). Nouveau solde : ${newBalance} crédits.`,
+        creditNotif.category,
+        creditNotif.categoryLabel,
+        creditNotif.badgeColor,
+        creditNotif.title,
+        creditNotif.subject,
+        creditNotif.content,
       ]
     );
 
@@ -2363,7 +2819,7 @@ app.delete('/api/admin/promos/:id', requireAdminAuth('promos'), async (req, res)
   }
 });
 
-// 4b. Suppression administrateur d'une création (base de données + Explorer + fichiers Cloudflare R2)
+// 4b. Suppression administrateur définitive d'une création (base de données + Explorer + fichiers R2 + tombstone)
 app.delete('/api/admin/songs/:id', requireAdminAuth('songs'), async (req, res) => {
   try {
     await ensureDbReady();
@@ -2371,28 +2827,62 @@ app.delete('/api/admin/songs/:id', requireAdminAuth('songs'), async (req, res) =
     if (!id) return res.status(400).json({ success: false, error: 'id requis.' });
 
     const extraMediaUrls = Array.isArray(req.body?.mediaUrls) ? req.body.mediaUrls : [];
-    const r2Cleanup = await purgeCreationMediaFromR2(id, {
+    const taskIdParam = String(req.body?.taskId || req.query?.taskId || '').trim();
+    const candidateIds = Array.from(new Set([id, taskIdParam].filter(Boolean)));
+    const neonMatch = await query(`SELECT id, task_id, user_id FROM songs WHERE id = ANY($1::text[]) OR task_id = ANY($1::text[])`, [candidateIds]);
+    let ownerUid = '';
+    for (const r of (neonMatch.rows || [])) {
+      if (r.id) candidateIds.push(String(r.id));
+      if (r.task_id) candidateIds.push(String(r.task_id));
+      if (r.user_id && !ownerUid) ownerUid = String(r.user_id);
+    }
+    const allIds = Array.from(new Set(candidateIds.filter(Boolean)));
+
+    const r2Cleanup = await purgeCreationMediaFromR2(allIds, {
       extraMediaUrls,
       authHeader: req.headers.authorization || '',
     }).catch((err) => ({ deletedKeys: [], errors: [err.message] }));
 
-    await query('DELETE FROM songs WHERE id = $1 OR task_id = $1', [id]);
-    await query('DELETE FROM explorer_posts WHERE id = $1 OR original_song_id = $1', [id]);
+    await query('DELETE FROM songs WHERE id = ANY($1::text[]) OR task_id = ANY($1::text[])', [allIds]);
+    await query('DELETE FROM explorer_posts WHERE id = ANY($1::text[]) OR original_song_id = ANY($1::text[])', [allIds]);
+    await deleteSupabaseCreationsRows(allIds, req.headers.authorization || '', '').catch(() => {});
+    await recordDeletedCreations(allIds, ownerUid, taskIdParam || id);
 
-    // Nettoyer aussi la ligne de métadonnées dans Supabase creations si présente
-    try {
-      const { url: sbUrl, anonKey } = getSupabaseEnv();
-      const sbKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || anonKey || '').trim();
-      if (sbUrl && sbKey) {
-        const cleanId = encodeURIComponent(id);
-        await fetch(`${sbUrl}/rest/v1/creations?or=(id.eq.${cleanId},task_id.eq.${cleanId})`, {
-          method: 'DELETE',
-          headers: { apikey: sbKey, Authorization: `Bearer ${sbKey}` },
-        }).catch(() => {});
-      }
-    } catch {}
+    return res.json({ success: true, id, allIds, permanent: true, deletedR2Keys: r2Cleanup.deletedKeys || [] });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
 
-    return res.json({ success: true, id, deletedR2Keys: r2Cleanup.deletedKeys || [] });
+// 4c. Archivage / Désarchivage administrateur d'une création
+app.post('/api/admin/songs/:id/archive', requireAdminAuth('songs'), async (req, res) => {
+  try {
+    await ensureDbReady();
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ success: false, error: 'id requis.' });
+    const archivedFlag = req.body?.archived !== false;
+    await query(
+      `UPDATE songs SET archived = $2, archived_at = CASE WHEN $2 THEN NOW() ELSE NULL END, updated_at = CURRENT_TIMESTAMP WHERE id = $1 OR task_id = $1`,
+      [id, archivedFlag]
+    );
+    if (archivedFlag) {
+      await query('DELETE FROM explorer_posts WHERE id = $1 OR original_song_id = $1', [id]).catch(() => {});
+    }
+    await archiveSupabaseCreationsRows([id], req.headers.authorization || '', '', archivedFlag).catch(() => {});
+    return res.json({ success: true, id, archived: archivedFlag });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 4d. Suppression manuelle définitive d'une notification depuis l'administration (active ou archivée)
+app.delete('/api/admin/notifications/:id', requireAdminAuth('messages'), async (req, res) => {
+  try {
+    await ensureDbReady();
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ success: false, error: 'id requis.' });
+    const d = await query('DELETE FROM user_notifications WHERE id = $1', [id]);
+    return res.json({ success: true, id, deleted: d.rowCount || 0 });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -2422,7 +2912,11 @@ app.post('/api/admin/collaborators', requireAdminAuth('team'), async (req, res) 
     const cleanName = String(name || cleanEmail.split('@')[0]).trim();
 
     let resolvedSbUserId = String(supabaseUserId || '').trim() || null;
-    if (!resolvedSbUserId && password && String(password).length >= 6) {
+    if (!resolvedSbUserId && password) {
+      const pwdCheck = security.validatePasswordStrength(String(password));
+      if (!pwdCheck.valid) {
+        return res.status(400).json({ success: false, error: pwdCheck.error });
+      }
       const { url: sbUrl, anonKey: sbKey } = getSupabaseEnv();
       try {
         const sbResp = await fetch(`${sbUrl}/auth/v1/signup`, {
@@ -2440,6 +2934,10 @@ app.post('/api/admin/collaborators', requireAdminAuth('team'), async (req, res) 
           resolvedSbUserId = sbJson.user?.id || sbJson.id;
         }
       } catch {}
+      const argonHash = await security.hashPasswordArgon2(String(password)).catch(() => null);
+      if (argonHash) {
+        await query(`UPDATE users SET password_hash = $1 WHERE LOWER(email) = LOWER($2)`, [argonHash, cleanEmail]).catch(() => {});
+      }
     }
 
     const id = `adm_${crypto.randomUUID()}`;
@@ -2533,13 +3031,13 @@ app.post('/api/admin/withdrawals/:id/decision', requireAdminAuth('affiliation'),
         `notif_w_${Date.now()}`,
         w.user_id || 'all',
         decision === 'approve' ? 'promo' : 'info',
-        decision === 'approve' ? 'Retrait confirmé' : 'Statut retrait',
+        decision === 'approve' ? 'Retrait validé' : 'Retrait',
         decision === 'approve' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700',
-        decision === 'approve' ? 'Virement effectué' : 'Demande de retrait refusée',
-        `${w.amount_local} (${w.credits_converted} crédits)`,
+        decision === 'approve' ? 'Retrait validé' : 'Retrait refusé',
+        '',
         decision === 'approve'
-          ? `Ta demande de retrait (${w.amount_local}) via ${w.method} a été validée.`
-          : `Ta demande de retrait (${w.amount_local}) a été refusée.`,
+          ? 'Votre demande de retrait a été validée.'
+          : 'Votre demande de retrait a été refusée.',
       ]
     );
     return res.json({ success: true, withdrawal: w });

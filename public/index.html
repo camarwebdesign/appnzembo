@@ -138,16 +138,17 @@
   <script type="module" src="/musicStylesDictionary.js"></script>
   <!-- Supabase JS SDK CDN -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <!-- Variables d'environnement (locales ou servies par /env.local.js) -->
+  <!-- Variables d'environnement publiques uniquement (aucune clé secrète côté navigateur) -->
   <script src="/env.local.js"></script>
   <script>
     window.__NZEMBO_ENV__ = Object.assign({
       SUPABASE_URL: "https://xmkdtbwurwtigkdjehhz.supabase.co",
-      SUPABASE_ANON_KEY: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inhta2R0Ynd1cnd0aWdrZGplaGh6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQzMzU2NTEsImV4cCI6MjEwOTkxMTY1MX0.Yt9RqMgyHgQIbqK7SHZRgaAgltjQELZtylqGc1kM--Y",
-      ENGINE_BEARER_TOKEN: "6114d500a8a51a212812c2d3832d5dc5"
+      SUPABASE_ANON_KEY: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inhta2R0Ynd1cnd0aWdrZGplaGh6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQzMzU2NTEsImV4cCI6MjEwOTkxMTY1MX0.Yt9RqMgyHgQIbqK7SHZRgaAgltjQELZtylqGc1kM--Y"
     }, window.__NZEMBO_ENV__ || {});
   </script>
-  <!-- Nzembo Client Backend (Supabase Cloud + AI Engine) -->
+  <!-- Gestion du mode hors ligne Nzembo -->
+  <script src="/offline-guard.js" defer></script>
+  <!-- Nzembo Client Backend -->
   <script src="/nzembo-client.js"></script>
 
   <!-- Tailwind CSS CDN with dark mode support -->
@@ -1314,8 +1315,11 @@
           <h4 class="text-xs font-bold text-slate-900 dark:text-white">Centre de Notifications</h4>
         </div>
         <div class="flex items-center gap-2">
+          <button id="btn-notifs-archives-toggle" onclick="toggleNotificationsArchivesView()" class="text-[10px] text-slate-500 dark:text-slate-400 font-semibold hover:underline" title="Voir les notifications archivées">
+            Archives
+          </button>
           <button onclick="markAllNotificationsAsRead()" class="text-[10px] text-[var(--nz-accent)]  font-semibold hover:underline">
-            Tout marquer comme lu
+            Tout lire
           </button>
           <button onclick="clearAllNotificationsAction()" class="text-[10px] text-rose-500 font-semibold hover:underline" title="Effacer toutes les notifications">
             Vider
@@ -2641,6 +2645,7 @@
           <button onclick="filterCreations('video')" id="filter-video" class="filter-tab-btn flex-shrink-0 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-[var(--nz-surface)] text-slate-700 dark:text-slate-300 border border-[var(--nz-border)] transition-colors">Vidéos</button>
           <button onclick="filterCreations('cover_art')" id="filter-cover_art" class="filter-tab-btn flex-shrink-0 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-[var(--nz-surface)] text-slate-700 dark:text-slate-300 border border-[var(--nz-border)] transition-colors">Pochettes</button>
           <button onclick="filterCreations('lyrics_gen')" id="filter-lyrics_gen" class="filter-tab-btn flex-shrink-0 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-[var(--nz-surface)] text-slate-700 dark:text-slate-300 border border-[var(--nz-border)] transition-colors">Paroles</button>
+          <button onclick="filterCreations('archives')" id="filter-archives" class="filter-tab-btn flex-shrink-0 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-[var(--nz-surface)] text-slate-700 dark:text-slate-300 border border-[var(--nz-border)] transition-colors">Archives</button>
         </div>
 
         <div class="space-y-3" id="all-songs-list"></div>
@@ -2698,7 +2703,7 @@
               <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5" id="detected-currency-note">1 crédit = $0.80 USD. Conversion automatique en temps réel selon la devise choisie.</p>
             </div>
 
-            <!-- Currency Selector Dropdown (USD défaut + RDC CDF + Devises SasPay / PayTabs & Mondiales) -->
+            <!-- Currency Selector Dropdown -->
             <div class="flex items-center gap-2 self-start sm:self-auto">
               <span class="text-xs text-slate-500 dark:text-slate-400 font-medium">Devise :</span>
               <select id="currency-select" onchange="changeCurrency(this.value)" class="bg-[var(--nz-surface)] text-slate-900 dark:text-white text-xs font-bold px-3 py-1.5 rounded-xl border border-[var(--nz-border)] shadow-sm outline-none cursor-pointer max-w-[230px]">
@@ -2706,16 +2711,16 @@
                 <option value="CDF">CDF (Franc Congolais - RDC)</option>
                 <option value="EUR">EUR (€ Euro)</option>
                 <option value="GBP">GBP (£ Livre sterling)</option>
-                <option value="AED">AED (Dirham Émirats - SasPay)</option>
-                <option value="SAR">SAR (Riyal Saoudien - SasPay)</option>
-                <option value="QAR">QAR (Riyal Qatari - SasPay)</option>
-                <option value="BHD">BHD (Dinar Bahreïni - SasPay)</option>
-                <option value="OMR">OMR (Rial Omanais - SasPay)</option>
-                <option value="KWD">KWD (Dinar Koweïtien - SasPay)</option>
-                <option value="JOD">JOD (Dinar Jordanien - SasPay)</option>
-                <option value="IQD">IQD (Dinar Irakien - SasPay)</option>
-                <option value="EGP">EGP (Livre Égyptienne - SasPay)</option>
-                <option value="ILS">ILS (Shekel - SasPay)</option>
+                <option value="AED">AED (Dirham Émirats)</option>
+                <option value="SAR">SAR (Riyal Saoudien)</option>
+                <option value="QAR">QAR (Riyal Qatari)</option>
+                <option value="BHD">BHD (Dinar Bahreïni)</option>
+                <option value="OMR">OMR (Rial Omanais)</option>
+                <option value="KWD">KWD (Dinar Koweïtien)</option>
+                <option value="JOD">JOD (Dinar Jordanien)</option>
+                <option value="IQD">IQD (Dinar Irakien)</option>
+                <option value="EGP">EGP (Livre Égyptienne)</option>
+                <option value="ILS">ILS (Shekel)</option>
                 <option value="XAF">XAF (Franc CFA BEAC)</option>
                 <option value="XOF">XOF (Franc CFA BCEAO)</option>
                 <option value="NGN">NGN (₦ Naira nigérian)</option>
@@ -4765,20 +4770,69 @@
       }
     }
 
+    let _authLockoutTimer = null;
+
+    function startAuthLockoutCountdown(seconds) {
+      const btn = document.getElementById('auth-submit-btn');
+      let remaining = Math.max(1, Math.ceil(Number(seconds) || 20));
+      if (_authLockoutTimer) {
+        clearInterval(_authLockoutTimer);
+        _authLockoutTimer = null;
+      }
+      const applyTick = () => {
+        if (remaining <= 0) {
+          clearInterval(_authLockoutTimer);
+          _authLockoutTimer = null;
+          if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = `<span id="auth-submit-txt">${currentAuthMode === 'register' ? 'Créer mon compte' : 'Connexion'}</span>`;
+          }
+          clearAuthErrors();
+          return;
+        }
+        const msg = `Trop de tentatives échouées. Veuillez patienter ${remaining} seconde${remaining > 1 ? 's' : ''} avant de réessayer.`;
+        showAuthError(msg, false);
+        if (btn) {
+          btn.disabled = true;
+          btn.innerHTML = `<span id="auth-submit-txt">Patientez (${remaining}s)...</span>`;
+        }
+        remaining--;
+      };
+      applyTick();
+      _authLockoutTimer = setInterval(applyTick, 1000);
+    }
+
     async function handleAuthSubmit(e) {
       e.preventDefault();
       clearAuthErrors();
       const email = document.getElementById('auth-input-email').value.trim();
-      const password = document.getElementById('auth-input-password').value.trim();
+      const password = document.getElementById('auth-input-password').value;
       const name = document.getElementById('auth-input-name').value.trim();
       const rawRefInput = document.getElementById('auth-input-referral').value.trim();
       const referralCode = (rawRefInput || resolveCapturedReferralCode()).trim().toUpperCase();
       const btn = document.getElementById('auth-submit-btn');
 
+      if (currentAuthMode === 'register' && window.NzemboBackend && typeof window.NzemboBackend.validatePasswordStrength === 'function') {
+        const pwdCheck = window.NzemboBackend.validatePasswordStrength(password);
+        if (!pwdCheck.valid) {
+          showAuthError(pwdCheck.error, false);
+          return;
+        }
+      }
+
+      if (currentAuthMode !== 'register' && window.NzemboBackend && typeof window.NzemboBackend.getLoginLockStatus === 'function') {
+        const lockState = window.NzemboBackend.getLoginLockStatus(email);
+        if (lockState && lockState.locked) {
+          startAuthLockoutCountdown(lockState.retryAfterSec);
+          return;
+        }
+      }
+
       btn.disabled = true;
       const loadingLabel = currentAuthMode === 'register' ? 'Création du compte...' : 'Connexion en cours...';
       btn.innerHTML = `<span class="flex items-center gap-2"><svg class="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path></svg>${loadingLabel}</span>`;
 
+      let lockedByRateLimit = false;
       try {
         if (!window.NzemboBackend) {
           throw new Error('Service d\'authentification non chargé. Actualise la page.');
@@ -4806,15 +4860,20 @@
         }
       } catch (err) {
         const errMsg = (err && err.message) ? err.message : (currentAuthMode === 'register' ? 'Erreur lors de la création du compte.' : 'Erreur lors de la connexion.');
-        if (err && err.isUnconfirmedEmail) {
+        if (err && err.isRateLimited) {
+          lockedByRateLimit = true;
+          startAuthLockoutCountdown(err.retryAfterSec || 20);
+        } else if (err && err.isUnconfirmedEmail) {
           unconfirmedUserEmail = email;
           showAuthError(errMsg, true);
         } else {
           showAuthError(errMsg, false);
         }
       } finally {
-        btn.disabled = false;
-        btn.innerHTML = `<span id="auth-submit-txt">${currentAuthMode === 'register' ? 'Créer mon compte' : 'Connexion'}</span>`;
+        if (!lockedByRateLimit && !_authLockoutTimer) {
+          btn.disabled = false;
+          btn.innerHTML = `<span id="auth-submit-txt">${currentAuthMode === 'register' ? 'Créer mon compte' : 'Connexion'}</span>`;
+        }
       }
     }
 
@@ -5058,8 +5117,8 @@
 
     async function handleResetPasswordSubmit(e) {
       e.preventDefault();
-      const p1 = document.getElementById('reset-input-pwd1').value.trim();
-      const p2 = document.getElementById('reset-input-pwd2').value.trim();
+      const p1 = document.getElementById('reset-input-pwd1').value;
+      const p2 = document.getElementById('reset-input-pwd2').value;
       const errBox = document.getElementById('reset-pwd-error');
       const btn = document.getElementById('btn-reset-submit');
 
@@ -5068,10 +5127,19 @@
         errBox.textContent = '';
       }
 
-      if (p1.length < 6) {
+      if (window.NzemboBackend && typeof window.NzemboBackend.validatePasswordStrength === 'function') {
+        const chk = window.NzemboBackend.validatePasswordStrength(p1);
+        if (!chk.valid) {
+          if (errBox) {
+            errBox.classList.remove('hidden');
+            errBox.textContent = chk.error;
+          }
+          return;
+        }
+      } else if (p1.length < 8) {
         if (errBox) {
           errBox.classList.remove('hidden');
-          errBox.textContent = 'Le mot de passe doit comporter au moins 6 caractères.';
+          errBox.textContent = 'Le mot de passe doit comporter au moins 8 caractères.';
         }
         return;
       }
@@ -5824,12 +5892,60 @@
 
     // ================= NOTIFICATIONS & LECTURE DE MESSAGES =================
     let currentOpenMessageId = null;
+    let _showingArchivedNotifications = false;
+    let _cachedArchivedNotifications = [];
 
     function toggleNotifications() {
       const panel = document.getElementById('notifications-panel');
       panel.classList.toggle('hidden');
+      if (!panel.classList.contains('hidden')) {
+        _showingArchivedNotifications = false;
+        const tBtn = document.getElementById('btn-notifs-archives-toggle');
+        if (tBtn) tBtn.textContent = 'Archives';
+      }
       renderNotificationsUI();
     }
+
+    async function toggleNotificationsArchivesView() {
+      _showingArchivedNotifications = !_showingArchivedNotifications;
+      const tBtn = document.getElementById('btn-notifs-archives-toggle');
+      if (tBtn) tBtn.textContent = _showingArchivedNotifications ? 'Actives' : 'Archives';
+      if (_showingArchivedNotifications && window.NzemboBackend && typeof window.NzemboBackend.fetchArchivedNotifications === 'function') {
+        _cachedArchivedNotifications = await window.NzemboBackend.fetchArchivedNotifications().catch(() => []);
+      }
+      renderNotificationsUI();
+    }
+    window.toggleNotificationsArchivesView = toggleNotificationsArchivesView;
+
+    async function archiveNotificationAction(msgId) {
+      if (!window.NzemboStore || !msgId) return;
+      const arch = typeof window.NzemboStore.archiveMessage === 'function' ? window.NzemboStore.archiveMessage(msgId) : null;
+      if (arch) _cachedArchivedNotifications.unshift(arch);
+      renderNotificationsUI();
+      if (window.NzemboBackend && typeof window.NzemboBackend.archiveNotification === 'function') {
+        await window.NzemboBackend.archiveNotification(msgId, true).catch(() => {});
+      }
+      triggerToast('Notification archivée.', 'info');
+    }
+    window.archiveNotificationAction = archiveNotificationAction;
+
+    async function permanentDeleteArchivedNotificationAction(msgId) {
+      if (!msgId) return;
+      const target = _cachedArchivedNotifications.find(n => n && String(n.id) === String(msgId));
+      _cachedArchivedNotifications = _cachedArchivedNotifications.filter(n => n && String(n.id) !== String(msgId));
+      if (window.NzemboStore && typeof window.NzemboStore.deleteMessage === 'function') {
+        window.NzemboStore.deleteMessage(msgId);
+      }
+      renderNotificationsUI();
+      if (window.NzemboBackend && typeof window.NzemboBackend.deleteNotification === 'function') {
+        await window.NzemboBackend.deleteNotification(msgId, (target && (target.dedupe_key || target.dedupeKey)) || '', {
+          title: (target && target.title) || '',
+          content: (target && target.content) || ''
+        }).catch(() => {});
+      }
+      triggerToast('Notification archivée supprimée définitivement.', 'info');
+    }
+    window.permanentDeleteArchivedNotificationAction = permanentDeleteArchivedNotificationAction;
 
     function renderNotificationsUI() {
       if (!window.NzemboStore) return;
@@ -5842,6 +5958,7 @@
       const userMessages = (store.messages || []).filter(m =>
         m &&
         !m.isError &&
+        !m.archived &&
         m.category !== 'error' &&
         (
           !m.target ||
@@ -5867,6 +5984,29 @@
       }
 
       if (list) {
+        if (_showingArchivedNotifications) {
+          const archivedList = Array.isArray(_cachedArchivedNotifications) ? _cachedArchivedNotifications : [];
+          if (archivedList.length === 0) {
+            list.innerHTML = `<div class="p-4 text-center text-slate-400">Aucune notification archivée.</div>`;
+          } else {
+            list.innerHTML = archivedList.map(m => `
+              <div class="p-3.5 hover:bg-[var(--nz-track)]/60 transition-colors relative group">
+                <div class="pr-8">
+                  <div class="flex items-center gap-1.5 flex-wrap">
+                    <span class="px-2 py-0.5 rounded-full text-[9px] font-bold bg-[var(--nz-track)] text-[var(--nz-muted)]">Archivée</span>
+                    <h5 class="font-bold text-slate-900 dark:text-white">${escapeHtml(m.title || 'Notification')}</h5>
+                  </div>
+                  <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1 line-clamp-2">${escapeHtml(m.content || '')}</p>
+                </div>
+                <button onclick="event.stopPropagation(); permanentDeleteArchivedNotificationAction('${escapeHtmlAttr(m.id)}')" class="absolute top-3 right-2.5 p-1 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors cursor-pointer" title="Supprimer définitivement">
+                  <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+                </button>
+              </div>
+            `).join('');
+          }
+          return;
+        }
+
         if (userMessages.length === 0) {
           list.innerHTML = `<div class="p-4 text-center text-slate-400">Aucune notification.</div>`;
         } else {
@@ -5874,16 +6014,16 @@
             const isUnread = !m.readBy || (!m.readBy.includes(currentUserId) && !m.readBy.includes('current_user'));
             return `
               <div class="p-3.5 hover:bg-[var(--nz-track)]/60 transition-colors relative group ${isUnread ? 'bg-[var(--nz-accent-soft)] ' : ''}">
-                <div onclick="openMessageReader('${m.id}')" class="cursor-pointer pr-6">
+                <div onclick="openMessageReader('${escapeHtmlAttr(m.id)}')" class="cursor-pointer pr-14">
                   <div class="flex items-start justify-between gap-2">
                     <div class="flex items-center gap-1.5 flex-wrap">
-                      <span class="px-2 py-0.5 rounded-full text-[9px] font-bold ${m.badgeColor || 'bg-[var(--nz-accent-soft)] text-[var(--nz-accent)]'}">${m.categoryLabel || 'Message'}</span>
-                      <h5 class="font-bold text-slate-900 dark:text-white ${isUnread ? 'text-[var(--nz-accent)] ' : ''}">${m.title}</h5>
+                      <span class="px-2 py-0.5 rounded-full text-[9px] font-bold ${m.badgeColor || 'bg-[var(--nz-accent-soft)] text-[var(--nz-accent)]'}">${escapeHtml(m.categoryLabel || 'Message')}</span>
+                      <h5 class="font-bold text-slate-900 dark:text-white ${isUnread ? 'text-[var(--nz-accent)] ' : ''}">${escapeHtml(m.title)}</h5>
                     </div>
-                    <span class="text-[10px] text-slate-400 whitespace-nowrap">${m.date}</span>
+                    <span class="text-[10px] text-slate-400 whitespace-nowrap">${escapeHtml(m.date || '')}</span>
                   </div>
-                  ${m.subject ? `<p class="text-[11px] font-semibold text-slate-700 dark:text-slate-300 mt-1">${m.subject}</p>` : ''}
-                  <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-2">${m.content}</p>
+                  ${m.subject ? `<p class="text-[11px] font-semibold text-slate-700 dark:text-slate-300 mt-1">${escapeHtml(m.subject)}</p>` : ''}
+                  <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-2">${escapeHtml(m.content)}</p>
                   <div class="flex items-center gap-3 mt-2 text-[10px] text-slate-400">
                     <span class="flex items-center gap-1"><svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M14 10h4.764a2 2 0 011.789 2.894l-3.5 7A2 2 0 0115.263 21h-4.017c-.163 0-.326-.02-.485-.06L7 20m7-10V5a2 2 0 00-2-2h-.095c-.5 0-.905.405-.905.905 0 .714-.211 1.412-.608 2.006L7 11v9m7-10h-2M7 20H5a2 2 0 01-2-2v-6a2 2 0 012-2h2.5"/></svg> ${m.likes || 0}</span>
                     <span class="flex items-center gap-1"><svg class="w-3.5 h-3.5 text-rose-500 fill-current" viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg> ${m.loves || 0}</span>
@@ -5891,10 +6031,15 @@
                     <span class="ml-auto text-[var(--nz-accent)] font-semibold hover:underline inline-flex items-center gap-1">Lire la suite <svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></svg></span>
                   </div>
                 </div>
-                <!-- Bouton de suppression individuelle de la notification -->
-                <button onclick="event.stopPropagation(); deleteNotificationAction('${m.id}')" class="absolute top-3 right-2.5 p-1 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors" title="Supprimer cette notification">
-                  <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
-                </button>
+                <!-- Boutons Archiver & Supprimer individuellement -->
+                <div class="absolute top-3 right-2 flex items-center gap-0.5">
+                  <button onclick="event.stopPropagation(); archiveNotificationAction('${escapeHtmlAttr(m.id)}')" class="p-1 rounded-lg text-slate-400 hover:text-amber-500 hover:bg-amber-50 dark:hover:bg-amber-950/30 transition-colors cursor-pointer" title="Archiver cette notification">
+                    <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4" /></svg>
+                  </button>
+                  <button onclick="event.stopPropagation(); deleteNotificationAction('${escapeHtmlAttr(m.id)}')" class="p-1 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors cursor-pointer" title="Supprimer cette notification">
+                    <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+                  </button>
+                </div>
               </div>
             `;
           }).join('');
@@ -5908,7 +6053,10 @@
         const removed = window.NzemboStore.deleteMessage(msgId);
         renderNotificationsUI();
         if (window.NzemboBackend && typeof window.NzemboBackend.deleteNotification === 'function') {
-          await window.NzemboBackend.deleteNotification(msgId, (removed && removed.dedupeKey) || '').catch(() => {});
+          await window.NzemboBackend.deleteNotification(msgId, (removed && removed.dedupeKey) || '', {
+            title: (removed && removed.title) || '',
+            content: (removed && removed.content) || ''
+          }).catch(() => {});
         }
         triggerToast('Notification supprimée définitivement.', 'info');
       });
@@ -6992,7 +7140,6 @@
         }
         if (dropzone) dropzone.classList.add('hidden');
 
-        console.log('[Custom Cover] Hébergée sur Cloudflare R2:', publicUrl);
         triggerToast('Photo recadrée en carré (1:1) et téléversée !', 'success');
       } catch (err) {
         console.error('Erreur traitement pochette personnalisée:', err);
@@ -8659,7 +8806,7 @@
 
                   if (retryLyrics && typeof retryLyrics === 'string' && retryLyrics.trim().length > 30 &&
                       (typeof lyricsMatchesTargetLanguage !== 'function' || lyricsMatchesTargetLanguage(retryLyrics, langPrimary, langSecondary))) {
-                    console.log(`[Nzembo Paroles] Relance validée avec succès en ${langPrimary} !`);
+
                     targetLyrics = retryLyrics.trim();
                   }
                 } catch (errRetry) {
@@ -9087,7 +9234,7 @@
     }
 
     async function startSongGeneration() {
-      console.log(' [startSongGeneration] Clic capturé sur Générer ma chanson');
+
       try {
         if (window.NzemboBackend && typeof window.NzemboBackend.getUserCredits === 'function') {
           try {
@@ -9131,8 +9278,6 @@
 
         // RÈGLE STRICTE POINT 1 : Si Étape 3 vide, extraire éventuellement un nom de l'Étape 4 (ex: "Girex"), sinon laisser vide ""
         const recipient = explicitRecipient || extractNameFromStory(userMessage, keywords);
-
-        console.log(' [startSongGeneration] Données utilisateur:', { recipient, relationship, selectedStyle, styleName, occasionName });
 
         const primaryLangEl = document.getElementById('select-language') || document.getElementById('select-language-primary');
         const secondaryLangEl = document.getElementById('select-language-secondary');
@@ -9218,8 +9363,6 @@
           ? `[Genre: ${styleName}] [Authentic Style & Instruments: ${mandatoryTags}] ${forbiddenTags ? '[Forbidden Elements: ' + forbiddenTags + ']' : ''} [Tempo: ${tempoBpm}]. Composition musicale 100% instrumentale sans paroles, style authentique ${styleName}, pour l'occasion ${occasionName}. Ambiance : ${userMessage}. Arrangements soignés, instruments d'origine garantis, mastering studio professionnel.`
           : `[Genre: ${styleName}] [Tags: ${styleTags}] [Language: ${primaryLang}${secondaryLang ? ' + ' + secondaryLang + ' (Bilingual)' : ' ONLY (100% Monolingual)'}] ${langNotice} [Authentic Style & Instruments: ${mandatoryTags}] ${forbiddenTags ? '[Forbidden Elements: ' + forbiddenTags + ']' : ''} [Tempo: ${tempoBpm}] ${vocalNuance ? '[Vocal Delivery & Nuances: ' + vocalNuance + ']' : ''}. Chanson authentique de style ${styleName} pour l'occasion ${occasionName} ${recipientNotice}. Interprétation vocale : ${styleTags}. Histoire et anecdotes : ${userMessage}. ${keywords ? 'Mots-clés : ' + keywords + '.' : ''} Paroles chantées obligatoirement dans ${secondaryLang ? 'le mélange bilingue ' + primaryLang + ' et ' + secondaryLang : 'la seule langue ' + primaryLang} avec émotion et énergie, arrangements authentiques de style ${styleName}.`;
 
-        console.log(' [startSongGeneration] Prompt et Tags construits avec succès:', { styleTags, fullPrompt });
-
         // 2. Récupération STRICTE des paroles validées à l'étape Paroles (depuis textarea-song-lyrics-editable)
         const lyricsTextarea = document.getElementById('textarea-song-lyrics-editable');
         let validatedLyrics = '';
@@ -9267,7 +9410,7 @@
 
         try {
           if (window.NzemboBackend && window.NzemboBackend.generateMusic) {
-            console.log(' [startSongGeneration] Envoi de la requête studio via NzemboBackend...');
+
             const genResult = await window.NzemboBackend.generateMusic({
               prompt: fullPrompt,
               styleId: effSty.id,
@@ -9304,7 +9447,7 @@
             if (genResult.remainingCredits !== undefined && !isNaN(Number(genResult.remainingCredits))) {
               updateCreditDisplays(genResult.remainingCredits);
             }
-            console.log('Tâche studio IA lancée:', taskId, 'ETA:', genEta);
+
             if (typeof showCreationLaunchedPopup === 'function') {
               showCreationLaunchedPopup({
                 taskId: taskId,
@@ -9364,7 +9507,7 @@
             if (typeof persistUserSongs === 'function') {
               persistUserSongs(userSongs);
             } else {
-              try { localStorage.setItem('nzembo_user_songs', JSON.stringify(userSongs)); } catch(e){}
+              if (typeof persistUserSongs === 'function') persistUserSongs(userSongs);
 
 
             }
@@ -9442,7 +9585,6 @@
           // Interrogation du statut réel
           try {
             const statusData = await window.NzemboBackend.pollMusicStatus(taskId);
-            console.log('Statut création IA:', statusData.status);
 
             if (pollHandled) return;
             if (statusData.completed && (statusData.audioUrl || statusData.audioUrl2)) {
@@ -10224,11 +10366,17 @@
         communitySongs.forEach(c => { if (c) delete c._justPublished; });
       }
 
+      const creatorAvatar = (currentUser && currentUser.avatar_url)
+        || (currentUser && currentUser.id ? localStorage.getItem('nzembo_user_avatar_' + currentUser.id) : '')
+        || localStorage.getItem('nzembo_user_avatar')
+        || '';
+
       const newPost = {
         id: 'comm_' + Date.now(),
         originalSongId: song.id || songId,
         userId: (currentUser && currentUser.id) || song.userId || 'user',
         artist: (currentUser && currentUser.name) || 'Artiste Nzembo',
+        avatarUrl: creatorAvatar,
         title: song.title || 'Création Nzembo',
         style: song.style || (vidUrl ? 'Vidéo MP4' : 'Musique'),
         styleKey: 'rumba',
@@ -10452,17 +10600,71 @@
       if (typeof renderShorts === 'function') renderShorts();
       triggerToast('Création supprimée définitivement.', 'info');
 
-      // ── SUPPRESSION DÉFINITIVE DANS CLOUDFLARE R2, SUPABASE & NEON ──
+      // ── SUPPRESSION DÉFINITIVE (OU ARCHIVAGE DE SECOURS) DANS BASE DE DONNÉES & STOCKAGE ──
       if (window.NzemboBackend && typeof window.NzemboBackend.deleteCreation === 'function') {
-        await window.NzemboBackend.deleteCreation(songId, deletedMediaUrls, {
+        const delResult = await window.NzemboBackend.deleteCreation(songId, deletedMediaUrls, {
           taskId: targetTaskId,
           relatedIds
-        }).catch(function(e) {
-          console.warn('Suppression creation:', e.message);
-        });
+        }).catch(() => ({ success: false }));
+
+        if (delResult && delResult.archived) {
+          window._archivedUserSongs = Array.isArray(window._archivedUserSongs) ? window._archivedUserSongs : [];
+          triggerToast('Création archivée (accessible dans « Archives » pour suppression manuelle).', 'info');
+        }
       }
     }
     window.deleteSongCreation = deleteSongCreation;
+
+    async function archiveSongCreation(songId, archived = true) {
+      if (!songId) return;
+      const curUser = (window.NzemboBackend && typeof window.NzemboBackend.getCurrentUser === 'function') ? window.NzemboBackend.getCurrentUser() : null;
+      const resolvedUid = (curUser && curUser.id) ? String(curUser.id).trim() : '';
+      const currentList = (window.userSongs && Array.isArray(window.userSongs)) ? window.userSongs : (typeof userSongs !== 'undefined' && Array.isArray(userSongs) ? userSongs : []);
+      const targetSong = currentList.find(s => s && (String(s.id) === String(songId) || String(s.taskId) === String(songId)));
+      const targetTaskId = (targetSong && targetSong.taskId) ? String(targetSong.taskId) : '';
+
+      if (archived) {
+        const nextList = currentList.filter(s => s && String(s.id) !== String(songId) && String(s.taskId) !== String(songId));
+        window.userSongs = nextList;
+        userSongs = nextList;
+        if (typeof persistUserSongs === 'function') persistUserSongs(nextList, resolvedUid);
+        if (Array.isArray(communitySongs)) {
+          communitySongs = communitySongs.filter(c => c && String(c.originalSongId) !== String(songId) && String(c.id) !== String(songId));
+          window.communitySongs = communitySongs;
+          if (typeof persistCommunitySongs === 'function') persistCommunitySongs(communitySongs);
+        }
+        if (targetSong) {
+          window._archivedUserSongs = Array.isArray(window._archivedUserSongs) ? window._archivedUserSongs : [];
+          window._archivedUserSongs.unshift({ ...targetSong, archived: true });
+        }
+      } else {
+        window._archivedUserSongs = (window._archivedUserSongs || []).filter(s => s && String(s.id) !== String(songId));
+      }
+
+      if (window.NzemboBackend && typeof window.NzemboBackend.archiveCreation === 'function') {
+        await window.NzemboBackend.archiveCreation(songId, archived, targetTaskId).catch(() => {});
+      }
+      if (!archived && resolvedUid && typeof loadUserCreationsFromSupabase === 'function') {
+        await loadUserCreationsFromSupabase(resolvedUid).catch(() => {});
+      }
+      renderRecentSongs();
+      renderAllSongs();
+      if (typeof renderCommunityFeed === 'function') renderCommunityFeed(true);
+      triggerToast(archived ? 'Création archivée (masquée de la vue active).' : 'Création restaurée.', 'info');
+    }
+    window.archiveSongCreation = archiveSongCreation;
+
+    function confirmPermanentDeleteArchivedSong(songId) {
+      showDeleteConfirmModal('Supprimer définitivement cette création archivée ? Cette action est irréversible.', async () => {
+        window._archivedUserSongs = (window._archivedUserSongs || []).filter(s => s && String(s.id) !== String(songId) && String(s.taskId) !== String(songId));
+        if (window.NzemboBackend && typeof window.NzemboBackend.deleteCreation === 'function') {
+          await window.NzemboBackend.deleteCreation(songId, [], { force: true }).catch(() => {});
+        }
+        renderAllSongs();
+        triggerToast('Création archivée supprimée définitivement.', 'info');
+      });
+    }
+    window.confirmPermanentDeleteArchivedSong = confirmPermanentDeleteArchivedSong;
 
     // Publier un Short depuis le Modal Vidéo sur Explorer (Partage UNIQUE)
     function shareShortToExplorerAction() {
@@ -10485,11 +10687,16 @@
       }
 
       const defaultCover = typeof getDefaultSongCover === 'function' ? getDefaultSongCover('afrobeat', 'Short') : '';
+      const shortAvatar = (currentUser && currentUser.avatar_url)
+        || (currentUser && currentUser.id ? localStorage.getItem('nzembo_user_avatar_' + currentUser.id) : '')
+        || localStorage.getItem('nzembo_user_avatar')
+        || '';
       const shortPost = {
         id: 'comm_short_' + Date.now(),
         originalSongId: 'short_' + Date.now(),
         userId: (currentUser && currentUser.id) || 'user',
         artist: (currentUser && currentUser.name) || 'Compte Nzembo',
+        avatarUrl: shortAvatar,
         title: title,
         style: 'Short Musical 9:16',
         styleKey: 'afrobeat',
@@ -10970,7 +11177,7 @@
         if (blob && typeof r2Uploader === 'function') {
           const cdnCover = await r2Uploader(blob, 'ai_cover_' + Date.now() + '.jpg', 'covers');
           if (cdnCover && /^https?:\/\//i.test(cdnCover)) {
-            console.log('[generateHDCoverArt] Pochette IA hébergée sur Cloudflare R2:', cdnCover);
+
             return cdnCover;
           }
         }
@@ -11165,7 +11372,7 @@
       if (typeof persistUserSongs === 'function') {
         persistUserSongs(list);
       } else {
-        try { localStorage.setItem('nzembo_user_songs', JSON.stringify(list)); } catch (e) {}
+        
       }
     }
 
@@ -12516,7 +12723,7 @@
         if (typeof persistUserSongs === 'function') {
           persistUserSongs(targetList);
         } else {
-          try { localStorage.setItem('nzembo_user_songs', JSON.stringify(targetList)); } catch (e) {}
+          
         }
         if (typeof renderAllSongs === 'function') renderAllSongs();
         if (typeof renderRecentSongs === 'function') renderRecentSongs();
@@ -12573,7 +12780,7 @@
           if (typeof persistUserSongs === 'function') {
             persistUserSongs(list);
           } else {
-            try { localStorage.setItem('nzembo_user_songs', JSON.stringify(list)); } catch(e){}
+            
           }
 
           // ── MISE À JOUR DANS SUPABASE CLOUD (STATUT 'termine') ──
@@ -13809,7 +14016,6 @@
         pollInFlight = true;
         try {
           const pollRes = await window.NzemboBackend.pollStudioTask(taskId, convType);
-          console.log(`[Studio Tool ${currentActiveStudioToolKey}] Statut:`, pollRes.status);
 
           if (pollRes.completed && (pollRes.audioUrl || pollRes.videoUrl || pollRes.textResult || pollRes.coverUrl || pollRes.vocalUrl)) {
             clearInterval(progressTimer);
@@ -14002,7 +14208,7 @@
       if (typeof persistUserSongs === 'function') {
         persistUserSongs(userSongs);
       } else {
-        try { localStorage.setItem('nzembo_user_songs', JSON.stringify(userSongs)); } catch (e) {}
+        
       }
       renderRecentSongs();
       renderAllSongs();
@@ -14050,11 +14256,11 @@
       window._saspayCheckoutInProgress = true;
       if (btn) {
         btn.disabled = true;
-        btn.innerHTML = '<span>Redirection vers SasPay...</span>';
+        btn.innerHTML = '<span>Redirection vers le paiement...</span>';
       }
 
       try {
-        triggerToast(`Initialisation du paiement sécurisé SasPay pour ${qty} crédit(s)...`, 'info');
+        triggerToast(`Initialisation du paiement sécurisé pour ${qty} crédit(s)...`, 'info');
         const backendUrl = getNzemboBackendBase();
         const returnBase = (window.location.protocol === 'http:' || window.location.protocol === 'https:')
           ? (window.location.origin + window.location.pathname)
@@ -14078,7 +14284,7 @@
 
         const data = await response.json().catch(() => ({}));
         if (!response.ok || !data.success || !data.checkoutUrl || !/^https?:\/\//i.test(data.checkoutUrl)) {
-          throw new Error(data.error || 'Impossible de générer le lien de paiement SasPay.');
+          throw new Error('Impossible d\'initialiser le paiement pour le moment.');
         }
 
         try {
@@ -14103,7 +14309,7 @@
         const res = await fetch(`${backendUrl}/api/payments/saspay/verify/${encodeURIComponent(orderId)}`);
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.success) {
-          throw new Error(data.error || 'Vérification SasPay impossible.');
+          throw new Error('Vérification du paiement impossible.');
         }
 
         if (data.verified && data.status === 'SUCCESS') {
@@ -14150,11 +14356,11 @@
             }
             if (!fetchedPaymentNotif && typeof pushUserInboxAlert === 'function') {
               pushUserInboxAlert({
-                title: 'Crédits ajoutés à ton compte',
-                subject: `+${added} crédits disponibles`,
-                content: `Ton paiement SasPay (${orderId}) a été confirmé. Nouveau solde : ${userCredits} crédits.`,
+                title: 'Crédit ajouté',
+                subject: '',
+                content: 'Votre crédit a été ajouté.',
                 category: 'payment',
-                categoryLabel: 'Paiement validé',
+                categoryLabel: 'Crédits',
                 badgeColor: 'emerald',
                 dedupeKey: 'payment_ok_' + String(orderId || ''),
                 playSound: false,
@@ -15733,7 +15939,7 @@
     let activeCreationsFilter = 'all';
     window.activeCreationsFilter = activeCreationsFilter;
     function filterCreations(cat) {
-      const normalized = normalizeCreationCat(cat);
+      const normalized = cat === 'archives' ? 'archives' : normalizeCreationCat(cat);
       activeCreationsFilter = normalized;
       window.activeCreationsFilter = normalized;
       document.querySelectorAll('.filter-tab-btn').forEach(btn => {
@@ -15745,25 +15951,32 @@
         activeBtn.classList.add('bg-[var(--nz-accent)]', 'text-[var(--nz-on-accent)]', 'border-[var(--nz-accent)]', 'font-bold');
         activeBtn.classList.remove('bg-[var(--nz-surface)]', 'border-[var(--nz-border)]', 'text-[var(--nz-muted)]', 'font-semibold');
       }
+      if (normalized === 'archives' && window.NzemboBackend && typeof window.NzemboBackend.getArchivedCreations === 'function') {
+        window.NzemboBackend.getArchivedCreations().then((archList) => {
+          window._archivedUserSongs = Array.isArray(archList) ? archList : [];
+          renderAllSongs();
+        }).catch(() => renderAllSongs());
+        return;
+      }
       renderAllSongs();
     }
     window.filterCreations = filterCreations;
     window.renderAllSongs = renderAllSongs;
 
-    // RENDER ALL SONGS (MES CRÉATIONS - TOUS + 12 CATÉGORIES & CARTES INTERACTIVES COMPLÈTES)
+    // RENDER ALL SONGS (MES CRÉATIONS - TOUS + 12 CATÉGORIES + ARCHIVES)
     function renderAllSongs() {
       const container = document.getElementById('all-songs-list');
       if (!container) return;
 
-      const rawSongs = (window.userSongs && Array.isArray(window.userSongs) && window.userSongs.length)
+      const rawSongs = Array.isArray(window.userSongs)
         ? window.userSongs
-        : ((typeof userSongs !== 'undefined' && Array.isArray(userSongs) && userSongs.length) ? userSongs : (typeof loadPersistedUserSongs === 'function' ? loadPersistedUserSongs() : []));
-      const allSongs = (typeof sanitizeCreationList === 'function') ? sanitizeCreationList(rawSongs) : rawSongs;
+        : ((typeof userSongs !== 'undefined' && Array.isArray(userSongs)) ? userSongs : (typeof loadPersistedUserSongs === 'function' ? loadPersistedUserSongs() : []));
+      const allSongs = ((typeof sanitizeCreationList === 'function') ? sanitizeCreationList(rawSongs) : rawSongs).filter(s => s && !s.archived && !(s.metadata && s.metadata.archived));
       userSongs = allSongs;
       window.userSongs = allSongs;
 
       function matchCreationCategory(s, cat) {
-        if (!s || s.hasFailed) return false;
+        if (!s || s.hasFailed || s.archived) return false;
         const targetKey = normalizeCreationCat(cat);
         if (targetKey === 'all') return true;
         const itemKey = getCanonicalToolCategory(s);
@@ -15771,6 +15984,7 @@
       }
 
       const isEn = (typeof currentLang !== 'undefined' && currentLang === 'en');
+      const archivedSongsList = Array.isArray(window._archivedUserSongs) ? window._archivedUserSongs : [];
       // Compteur précis de vraies créations musicales/médias (exclut uniquement les notes de paroles pures)
       const musicSongsCount = allSongs.filter(s => s && !s.hasFailed && getCanonicalToolCategory(s) !== 'lyrics_gen').length;
       const countBadge = document.getElementById('songs-count-badge');
@@ -15783,7 +15997,7 @@
       const homeCount = document.getElementById('stat-song-count');
       if (homeCount) homeCount.textContent = String(musicSongsCount);
 
-      // Mettre à jour les libellés et compteurs de Tous + les 12 boutons de catégories
+      // Mettre à jour les libellés et compteurs de Tous + les 12 boutons de catégories + Archives
       const categoryFilterButtons = [
         { id: 'filter-all', label: isEn ? 'All' : 'Tous', cat: 'all' },
         { id: 'filter-generation', label: isEn ? 'Compositions' : 'Compositions', cat: 'generation' },
@@ -15800,7 +16014,8 @@
         { id: 'filter-lyrics_gen', label: isEn ? 'Lyrics Generator' : 'Paroles', cat: 'lyrics_gen' }
       ];
 
-      const currentFilter = normalizeCreationCat(typeof activeCreationsFilter !== 'undefined' ? activeCreationsFilter : 'all');
+      const rawFilter = typeof activeCreationsFilter !== 'undefined' ? activeCreationsFilter : 'all';
+      const currentFilter = rawFilter === 'archives' ? 'archives' : normalizeCreationCat(rawFilter);
       activeCreationsFilter = currentFilter;
       window.activeCreationsFilter = currentFilter;
 
@@ -15816,6 +16031,45 @@
           }
         }
       });
+
+      const archBtnEl = document.getElementById('filter-archives');
+      if (archBtnEl) {
+        archBtnEl.textContent = `${isEn ? 'Archives' : 'Archives'}${archivedSongsList.length ? ' (' + archivedSongsList.length + ')' : ''}`;
+        archBtnEl.className = currentFilter === 'archives'
+          ? 'filter-tab-btn flex-shrink-0 px-3.5 py-1.5 rounded-full text-xs font-bold bg-[var(--nz-accent)] text-[var(--nz-on-accent)] border border-[var(--nz-accent)] transition-colors cursor-pointer'
+          : 'filter-tab-btn flex-shrink-0 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-[var(--nz-surface)] text-[var(--nz-muted)] border border-[var(--nz-border)] hover:text-[var(--nz-text)] transition-colors cursor-pointer';
+      }
+
+      if (currentFilter === 'archives') {
+        container.className = 'space-y-3';
+        if (archivedSongsList.length === 0) {
+          container.innerHTML = `
+            <div class="text-center py-10 bg-[var(--nz-surface)] rounded-2xl border border-[var(--nz-border)] p-6 space-y-2">
+              <p class="text-sm font-bold text-slate-800 dark:text-white">${isEn ? 'No archived creations' : 'Aucune création archivée'}</p>
+              <p class="text-xs text-slate-500 dark:text-slate-400">${isEn ? 'Archived tracks are hidden from your active library and can be permanently deleted here.' : 'Les créations archivées sont masquées de ta vue active et peuvent être supprimées définitivement ici.'}</p>
+            </div>`;
+          return;
+        }
+        container.innerHTML = archivedSongsList.map(s => {
+          const aid = String(s.id || s.taskId || '');
+          const cover = s.albumCover || s.coverUrl || getDefaultSongCover(s.style, '');
+          return `
+            <div class="bg-[var(--nz-surface)] p-3.5 rounded-2xl border border-[var(--nz-border)] flex items-center justify-between gap-3">
+              <div class="flex items-center gap-3 min-w-0 flex-1">
+                <img src="${escapeHtmlAttr(cover)}" alt="" class="w-11 h-11 rounded-xl object-cover flex-shrink-0 border border-[var(--nz-border)] opacity-80">
+                <div class="min-w-0 flex-1">
+                  <p class="text-xs sm:text-sm font-bold text-[var(--nz-text)] truncate">${escapeHtml(s.title || 'Création archivée')}</p>
+                  <p class="text-[10px] text-[var(--nz-muted)] truncate">${escapeHtml(s.style || 'Archivée')} · ${escapeHtml(s.date || '')}</p>
+                </div>
+              </div>
+              <div class="flex items-center gap-1.5 flex-shrink-0">
+                <button type="button" onclick="archiveSongCreation('${escapeHtmlAttr(aid)}', false)" class="px-2.5 py-1.5 rounded-lg border border-[var(--nz-border)] text-[11px] font-bold text-[var(--nz-text)] hover:bg-[var(--nz-track)] cursor-pointer">Restaurer</button>
+                <button type="button" onclick="confirmPermanentDeleteArchivedSong('${escapeHtmlAttr(aid)}')" class="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer">Supprimer</button>
+              </div>
+            </div>`;
+        }).join('');
+        return;
+      }
 
       const isLyricsCategory = currentFilter === 'lyrics_gen';
       const isCoverGalleryCategory = currentFilter === 'cover_art';
@@ -16326,6 +16580,16 @@
           : `${listenCount} écoute${listenCount > 1 ? 's' : ''}`;
         const mediaUrl = s.videoUrl || s.audioUrl || '';
         const isVideoPost = Boolean(s.videoUrl || (mediaUrl && /\.mp4(\?|$)/i.test(mediaUrl)));
+        const creatorName = String(s.artist || 'Nzembo Studio').trim();
+        const creatorInitials = creatorName
+          .split(/\s+/)
+          .filter(Boolean)
+          .slice(0, 2)
+          .map(p => p.charAt(0).toUpperCase())
+          .join('') || 'NZ';
+        const creatorAvatarUrl = (s.avatarUrl && /^https?:\/\//i.test(String(s.avatarUrl)))
+          ? String(s.avatarUrl)
+          : (isOwner && activeAuthUser && activeAuthUser.avatar_url ? String(activeAuthUser.avatar_url) : '');
 
         return `
           <div id="${cardId}" data-song-id="${escapeHtmlAttr(s.id)}" data-audio-url="${escapeHtmlAttr(mediaUrl)}" data-is-video="${isVideoPost ? '1' : '0'}" data-song-title="${encodeURIComponent(s.title || 'Création Nzembo')}" onclick="handleExplorerCardCenterTap(event, '${cardId}')" oncontextmenu="return false;" class="explorer-song-card snap-start h-full min-h-[460px] sm:min-h-[560px] relative rounded-3xl overflow-hidden flex flex-col justify-between p-4 sm:p-6 bg-slate-900 shadow-2xl border border-[var(--nz-border)] cursor-pointer select-none">
@@ -16360,13 +16624,21 @@
             <!-- Zone centrale tactile dédiée au clic direct Play/Pause -->
             <div class="relative z-20 flex-1 flex items-center justify-center my-4" title="${isEn ? 'Tap to play or pause' : 'Toucher pour lire ou mettre en pause'}"></div>
 
-            <!-- Centre / Bas : Titre, Créateur & Barre de progression uniquement + Actions sociales strictes (J'aime, Favoris manuels, Partager) -->
-            <div class="relative z-20 flex items-end justify-between gap-4 mt-auto">
-              <!-- Info morceau et Barre de progression audio/vidéo uniquement -->
+            <!-- Centre / Bas : Photo de profil créateur + Titre + Nom du créateur & Barre de progression + Actions épurées -->
+            <div class="relative z-20 flex items-end justify-between gap-3 sm:gap-4 mt-auto">
+              <!-- Info morceau avec photo de profil du créateur -->
               <div class="flex-1 min-w-0 space-y-2.5">
-                <div class="space-y-0.5">
-                  <h3 class="text-lg sm:text-2xl font-black text-white drop-shadow-lg truncate">${escapeHtml(s.title)}</h3>
-                  <p class="text-xs text-[#F5B83D] font-semibold drop-shadow-sm truncate">${escapeHtml(s.artist || 'Nzembo Studio')}</p>
+                <div class="flex items-center gap-2.5 min-w-0">
+                  <div class="explorer-creator-avatar w-9 h-9 sm:w-10 sm:h-10 rounded-full overflow-hidden flex-shrink-0 border border-white/35 bg-[#16271F] flex items-center justify-center shadow-md" aria-hidden="true">
+                    ${creatorAvatarUrl
+                      ? `<img src="${escapeHtmlAttr(creatorAvatarUrl)}" alt="${escapeHtmlAttr(creatorName)}" class="w-full h-full object-cover" onerror="this.style.display='none'; if(this.nextElementSibling) this.nextElementSibling.style.display='flex';"><span style="display:none" class="w-full h-full items-center justify-center text-xs font-extrabold text-[#1B1405] bg-[#F5B83D]">${escapeHtml(creatorInitials)}</span>`
+                      : `<span class="w-full h-full flex items-center justify-center text-xs font-extrabold text-[#1B1405] bg-[#F5B83D]">${escapeHtml(creatorInitials)}</span>`
+                    }
+                  </div>
+                  <div class="min-w-0 flex-1 space-y-0.5">
+                    <h3 class="text-base sm:text-2xl font-black text-white drop-shadow-lg truncate leading-tight">${escapeHtml(s.title)}</h3>
+                    <p class="text-xs text-[#F5B83D] font-semibold drop-shadow-sm truncate">${escapeHtml(creatorName)}</p>
+                  </div>
                 </div>
 
                 <!-- Barre de progression audio/vidéo épurée -->
@@ -16381,10 +16653,10 @@
                 </div>
               </div>
 
-              <!-- Boutons verticaux sur le côté droit : J'aime, Ajouter à mes favoris, Partager (aucun téléchargement ni Options) -->
+              <!-- Boutons verticaux sur le côté droit : icônes épurées sur mobile (favoris sans texte long sur mobile) -->
               <div class="flex flex-col items-center gap-2.5 pb-1 flex-shrink-0" onclick="event.stopPropagation()">
                 <!-- Bouton J'aime principal avec son compteur unique -->
-                <button type="button" onclick="toggleLikeFeedCard('${escapeHtmlAttr(s.id)}')" id="btn-like-${escapeHtmlAttr(s.id)}" class="flex flex-col items-center gap-0.5 group cursor-pointer" title="${isEn ? 'Like' : 'J\'aime'}">
+                <button type="button" onclick="toggleLikeFeedCard('${escapeHtmlAttr(s.id)}')" id="btn-like-${escapeHtmlAttr(s.id)}" class="flex flex-col items-center gap-0.5 group cursor-pointer" title="${isEn ? 'Like' : 'J\'aime'}" aria-label="${isEn ? 'Like' : 'J\'aime'}">
                   <div class="w-10 h-10 rounded-full bg-black/50 backdrop-blur-md border border-white/20 flex items-center justify-center text-white group-hover:scale-110 transition-transform">
                     <svg id="heart-svg-${escapeHtmlAttr(s.id)}" class="w-5 h-5 ${isLiked ? 'text-rose-500 fill-current' : 'text-white'}" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                       <path stroke-linecap="round" stroke-linejoin="round" d="M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z"/>
@@ -16393,35 +16665,35 @@
                   <span id="like-count-${escapeHtmlAttr(s.id)}" class="text-[10px] font-bold text-white drop-shadow-sm">${likeCount}</span>
                 </button>
 
-                <!-- Bouton explicite Ajouter à mes favoris (ajout manuel uniquement) -->
-                <button type="button" onclick="toggleFavoriteFeedCard('${escapeHtmlAttr(s.id)}')" id="btn-fav-${escapeHtmlAttr(s.id)}" class="flex flex-col items-center gap-0.5 group cursor-pointer" title="${isFavorited ? (isEn ? 'Remove from favorites' : 'Retirer de mes favoris') : (isEn ? 'Add to favorites' : 'Ajouter à mes favoris')}">
+                <!-- Bouton Favoris : icône seule sur mobile, libellé discret sur grand écran -->
+                <button type="button" onclick="toggleFavoriteFeedCard('${escapeHtmlAttr(s.id)}')" id="btn-fav-${escapeHtmlAttr(s.id)}" class="flex flex-col items-center gap-0.5 group cursor-pointer" title="${isFavorited ? (isEn ? 'Remove from favorites' : 'Retirer des favoris') : (isEn ? 'Favorite' : 'Favoris')}" aria-label="${isFavorited ? (isEn ? 'Remove from favorites' : 'Retirer des favoris') : (isEn ? 'Add to favorites' : 'Ajouter aux favoris')}">
                   <div class="w-10 h-10 rounded-full bg-black/50 backdrop-blur-md border border-white/20 flex items-center justify-center text-white group-hover:scale-110 transition-transform">
                     <svg id="fav-svg-${escapeHtmlAttr(s.id)}" class="w-5 h-5 ${isFavorited ? 'text-[#F5B83D] fill-current' : 'text-white'}" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                       <path stroke-linecap="round" stroke-linejoin="round" d="M5 5a2 2 0 012-2h10a2 2 0 012 2v16l-7-3.5L5 21V5z"/>
                     </svg>
                   </div>
-                  <span id="fav-label-${escapeHtmlAttr(s.id)}" class="text-[9px] font-semibold text-white drop-shadow-sm max-w-[68px] text-center leading-tight">${isFavorited ? (isEn ? 'Favorited' : 'En favoris') : (isEn ? 'Add to favs' : 'Ajouter à mes favoris')}</span>
+                  <span id="fav-label-${escapeHtmlAttr(s.id)}" class="hidden sm:inline text-[10px] font-semibold text-white drop-shadow-sm">${isFavorited ? (isEn ? 'Saved' : 'Favori') : (isEn ? 'Favorite' : 'Favoris')}</span>
                 </button>
 
                 <!-- Bouton Partager -->
-                <button type="button" onclick="shareExplorerSong('${escapeHtmlAttr(s.title)}', '${escapeHtmlAttr(s.id)}')" class="flex flex-col items-center gap-0.5 group cursor-pointer" title="${isEn ? 'Share' : 'Partager'}">
+                <button type="button" onclick="shareExplorerSong('${escapeHtmlAttr(s.title)}', '${escapeHtmlAttr(s.id)}')" class="flex flex-col items-center gap-0.5 group cursor-pointer" title="${isEn ? 'Share' : 'Partager'}" aria-label="${isEn ? 'Share' : 'Partager'}">
                   <div class="w-10 h-10 rounded-full bg-black/50 backdrop-blur-md border border-white/20 flex items-center justify-center text-white group-hover:scale-110 transition-transform">
                     <svg class="w-5 h-5 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                       <path stroke-linecap="round" stroke-linejoin="round" d="M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z"/>
                     </svg>
                   </div>
-                  <span class="text-[10px] font-medium text-white drop-shadow-sm">${isEn ? 'Share' : 'Partager'}</span>
+                  <span class="hidden sm:inline text-[10px] font-medium text-white drop-shadow-sm">${isEn ? 'Share' : 'Partager'}</span>
                 </button>
 
                 ${isOwner ? `
                 <!-- Bouton Retirer d'Explorer (visible UNIQUEMENT pour le propriétaire de cette chanson) -->
-                <button type="button" onclick="confirmRemoveFromExplorer('${escapeHtmlAttr(s.id)}', '${escapeHtmlAttr(s.originalSongId || '')}')" id="btn-unpublish-${escapeHtmlAttr(s.id)}" class="flex flex-col items-center gap-0.5 group cursor-pointer" title="${isEn ? 'Remove from Explore (keeps track in My Creations)' : 'Retirer d\'Explorer (conservée dans Mes créations)'}">
+                <button type="button" onclick="confirmRemoveFromExplorer('${escapeHtmlAttr(s.id)}', '${escapeHtmlAttr(s.originalSongId || '')}')" id="btn-unpublish-${escapeHtmlAttr(s.id)}" class="flex flex-col items-center gap-0.5 group cursor-pointer" title="${isEn ? 'Remove from Explore (keeps track in My Creations)' : 'Retirer d\'Explorer (conservée dans Mes créations)'}" aria-label="${isEn ? 'Remove from Explore' : 'Retirer d\'Explorer'}">
                   <div class="w-10 h-10 rounded-full bg-rose-600/80 hover:bg-rose-600 backdrop-blur-md border border-rose-300/40 flex items-center justify-center text-white group-hover:scale-110 transition-transform shadow-md">
                     <svg class="w-5 h-5 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                       <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
                     </svg>
                   </div>
-                  <span class="text-[9px] font-bold text-rose-200 drop-shadow-sm max-w-[68px] text-center leading-tight">${isEn ? 'Remove' : 'Retirer'}</span>
+                  <span class="hidden sm:inline text-[9px] font-bold text-rose-200 drop-shadow-sm">${isEn ? 'Remove' : 'Retirer'}</span>
                 </button>
                 ` : ''}
               </div>
@@ -17193,10 +17465,10 @@
       _pendingDeleteAction = onConfirm;
       if (confirmBtn) {
         confirmBtn.onclick = function() {
+          const actionToRun = _pendingDeleteAction;
           closeDeleteConfirmModal();
-          if (typeof _pendingDeleteAction === 'function') {
-            _pendingDeleteAction();
-            _pendingDeleteAction = null;
+          if (typeof actionToRun === 'function') {
+            actionToRun();
           }
         };
       }
@@ -17708,7 +17980,7 @@
           if (typeof persistUserSongs === 'function') {
             persistUserSongs(allCreations);
           } else {
-            try { localStorage.setItem('nzembo_user_songs', JSON.stringify(allCreations)); } catch (e) {}
+            
           }
         }
 
@@ -17806,7 +18078,7 @@
         if (typeof persistUserSongs === 'function') {
           persistUserSongs(allCreations);
         } else {
-          try { localStorage.setItem('nzembo_user_songs', JSON.stringify(allCreations)); } catch (e) {}
+          
         }
       }
 
@@ -18118,6 +18390,14 @@
 
         <div class="my-1 border-t border-[var(--nz-border)]"></div>
 
+        <!-- Archiver (masquer de la vue active pour suppression manuelle ultérieure) -->
+        <button type="button" onclick="closeMobileCardMenu(); archiveSongCreation('${safeId}', true)" class="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl hover:bg-amber-50 dark:hover:bg-amber-950/30 text-amber-700 dark:text-amber-300 text-xs font-bold transition-colors cursor-pointer text-left">
+          <span class="w-8 h-8 rounded-lg bg-amber-100 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400 flex items-center justify-center flex-shrink-0">
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4"/></svg>
+          </span>
+          <span>${isEn ? 'Archive' : 'Archiver'}</span>
+        </button>
+
         <!-- Supprimer -->
         <button type="button" onclick="closeMobileCardMenu(); confirmDeleteSong('${safeId}')" class="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-600 dark:text-rose-400 text-xs font-bold transition-colors cursor-pointer text-left">
           <span class="w-8 h-8 rounded-lg bg-rose-100 dark:bg-rose-950/70 text-rose-600 dark:text-rose-400 flex items-center justify-center flex-shrink-0">
@@ -18403,15 +18683,24 @@
       const favLbl = document.getElementById(`fav-label-${sid}`);
       const isEn = (typeof currentLang !== 'undefined' && currentLang === 'en');
 
+      const favBtn = document.getElementById(`btn-fav-${sid}`);
       if (favSet.has(sid)) {
         favSet.delete(sid);
         if (favSvg) favSvg.setAttribute('class', 'w-5 h-5 text-white');
-        if (favLbl) favLbl.textContent = isEn ? 'Add to favs' : 'Ajouter à mes favoris';
+        if (favLbl) favLbl.textContent = isEn ? 'Favorite' : 'Favoris';
+        if (favBtn) {
+          favBtn.setAttribute('title', isEn ? 'Favorite' : 'Favoris');
+          favBtn.setAttribute('aria-label', isEn ? 'Add to favorites' : 'Ajouter aux favoris');
+        }
         triggerToast(isEn ? 'Removed from your favorites.' : 'Retiré de mes favoris.', 'info');
       } else {
         favSet.add(sid);
         if (favSvg) favSvg.setAttribute('class', 'w-5 h-5 text-[#F5B83D] fill-current');
-        if (favLbl) favLbl.textContent = isEn ? 'Favorited' : 'En favoris';
+        if (favLbl) favLbl.textContent = isEn ? 'Saved' : 'Favori';
+        if (favBtn) {
+          favBtn.setAttribute('title', isEn ? 'Remove from favorites' : 'Retirer des favoris');
+          favBtn.setAttribute('aria-label', isEn ? 'Remove from favorites' : 'Retirer des favoris');
+        }
         triggerToast(isEn ? 'Added to your favorites!' : 'Ajouté à mes favoris !', 'success');
       }
 

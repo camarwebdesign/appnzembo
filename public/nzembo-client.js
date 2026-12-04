@@ -38,26 +38,178 @@
 
   const DEFAULT_PUBLIC_AUTH_URL = "https://xmkdtbwurwtigkdjehhz.supabase.co";
   const DEFAULT_PUBLIC_AUTH_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inhta2R0Ynd1cnd0aWdrZGplaGh6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQzMzU2NTEsImV4cCI6MjEwOTkxMTY1MX0.Yt9RqMgyHgQIbqK7SHZRgaAgltjQELZtylqGc1kM--Y";
-  const DEFAULT_ENGINE_BEARER_TOKEN = "6114d500a8a51a212812c2d3832d5dc5";
 
   function getEnvConfig() {
     const e = resolveNzemboEnv() || {};
     return {
       BACKEND_URL: (e.BACKEND_URL || '').trim(),
-      SUPABASE_URL: (e.SUPABASE_URL || e.NEXT_PUBLIC_SUPABASE_URL || DEFAULT_PUBLIC_AUTH_URL).trim(),
-      SUPABASE_ANON_KEY: (e.SUPABASE_ANON_KEY || e.NEXT_PUBLIC_SUPABASE_ANON_KEY || DEFAULT_PUBLIC_AUTH_KEY).trim(),
-      ENGINE_BEARER_TOKEN: (e.ENGINE_BEARER_TOKEN || e.NEXT_PUBLIC_ENGINE_BEARER_TOKEN || e.SUNO_BEARER_TOKEN || e.SUNO_API_KEY || DEFAULT_ENGINE_BEARER_TOKEN).trim()
+      SUPABASE_URL: (e.SUPABASE_URL || DEFAULT_PUBLIC_AUTH_URL).trim(),
+      SUPABASE_ANON_KEY: (e.SUPABASE_ANON_KEY || DEFAULT_PUBLIC_AUTH_KEY).trim()
     };
   }
 
   const STORAGE_BUCKET = "nzembo-media";
-  const DIRECT_ENGINE_BASE = "https://api.sunoapi.org/api/v1";
-  const MIRROR_ENGINE_BASE = "https://apibox.erweima.ai/api/v1";
-  const FILE_UPLOAD_BASE = "https://sunoapiorg.redpandaai.co/api";
   const WEBHOOK_NOOP_URL = "https://nzembo.net/api/webhook-noop";
   const SESSION_KEY = 'nzembo_auth_user';
   const PENDING_OTP_KEY = 'nzembo_pending_otp';
   const OTP_VERIFIED_UID_KEY = 'nzembo_otp_verified_uid';
+  const LOGIN_GUARD_STORAGE_KEY = 'nzembo_login_guard_v1';
+
+  // Validation stricte des mots de passe côté client (alignée avec server/security.js)
+  const WEAK_PASSWORDS = new Set([
+    '000', '0000', '00000', '000000', '0000000', '00000000', '000000000', '0000000000',
+    '111', '1111', '111111', '11111111', '222222', '333333', '444444', '555555', '666666', '777777', '888888', '999999',
+    '123', '1234', '12345', '123456', '1234567', '12345678', '123456789', '1234567890',
+    '012345', '0123456', '01234567', '012345678', '0123456789', '987654', '987654321', '9876543210', '654321',
+    '123123', '12341234', '112233', '11223344',
+    'password', 'password1', 'password12', 'password123', 'password1234', 'passw0rd', 'p@ssword', 'p@ssw0rd',
+    'motdepasse', 'motdepasse1', 'motdepasse123', 'motdepasse2024', 'motdepasse2025', 'motdepasse2026', 'mot de passe',
+    'azerty', 'azerty1', 'azerty12', 'azerty123', 'azerty1234', 'azertyui', 'azertyuiop',
+    'qwerty', 'qwerty1', 'qwerty12', 'qwerty123', 'qwerty1234', 'qwertyui', 'qwertyuiop',
+    'qsdfgh', 'qsdfghjk', 'asdfgh', 'asdfghjk', 'wxcvbn', 'zxcvbn', 'zxcvbnm',
+    'abcdef', 'abcdefg', 'abcdefgh', 'abcdefghi', 'abcdefghij', 'abc123', 'abc12345', 'abc123456',
+    'admin', 'admin123', 'admin1234', 'administrator', 'administrateur', 'root',
+    'nzembo', 'nzembo123', 'nzembo2025', 'nzembo2026', 'welcome', 'welcome123', 'bonjour', 'bonjour123',
+    'iloveyou', 'jetaime', 'letmein', 'test', 'test123', 'test1234', 'demo', 'demo1234'
+  ]);
+  const WEAK_ROOTS = ['password', 'passw0rd', 'motdepasse', 'azerty', 'qwerty', 'admin', 'nzembo', 'bonjour', 'welcome', 'abcdef', 'iloveyou', 'letmein', '123456', '000000'];
+  const KB_SEQUENCES = ['azertyuiopqsdfghjklmwxcvbn', 'qwertyuiopasdfghjklzxcvbnm', '01234567890', '09876543210', 'abcdefghijklmnopqrstuvwxyz', 'zyxwvutsrqponmlkjihgfedcba'];
+
+  function isSequentialRun(str) {
+    if (!str || str.length < 4) return false;
+    let asc = true, desc = true;
+    for (let i = 1; i < str.length; i++) {
+      const d = str.charCodeAt(i) - str.charCodeAt(i - 1);
+      if (d !== 1) asc = false;
+      if (d !== -1) desc = false;
+    }
+    return asc || desc;
+  }
+
+  function validatePasswordStrength(rawPassword) {
+    if (typeof rawPassword !== 'string' || rawPassword.length === 0) {
+      return { valid: false, error: 'Renseigne un mot de passe.' };
+    }
+    if (rawPassword.trim().length === 0) {
+      return { valid: false, error: 'Le mot de passe ne peut pas contenir uniquement des espaces.' };
+    }
+    const lower = rawPassword.toLowerCase();
+    const compact = lower.replace(/[\s._-]+/g, '');
+    const alnumOnly = lower.replace(/[^a-z0-9]/g, '');
+
+    if (WEAK_PASSWORDS.has(lower.trim()) || WEAK_PASSWORDS.has(compact) || WEAK_PASSWORDS.has(alnumOnly)) {
+      return { valid: false, error: 'Ce mot de passe est trop simple ou trop courant. Choisis un mot de passe plus robuste (lettres, chiffres, espaces ou caractères spéciaux).' };
+    }
+    if (rawPassword.length < 8) {
+      return { valid: false, error: 'Le mot de passe doit comporter au moins 8 caractères (espaces et caractères spéciaux autorisés).' };
+    }
+    if (rawPassword.length > 512) {
+      return { valid: false, error: 'Le mot de passe dépasse la taille maximale autorisée.' };
+    }
+    if (/^(.)\1+$/.test(compact) || new Set(compact.split('')).size <= 2) {
+      return { valid: false, error: 'Ce mot de passe est trop répétitif. Utilise une combinaison plus variée.' };
+    }
+    if (isSequentialRun(compact) || (alnumOnly.length >= 6 && isSequentialRun(alnumOnly))) {
+      return { valid: false, error: 'Les suites évidentes (12345678, abcdefgh...) sont interdites. Choisis un mot de passe plus sûr.' };
+    }
+    if (compact.length >= 6 && KB_SEQUENCES.some(r => r.includes(compact))) {
+      return { valid: false, error: 'Ce mot de passe suit une suite de clavier trop prévisible.' };
+    }
+    for (const w of WEAK_ROOTS) {
+      const re = new RegExp(`^\\d{0,4}${w}\\d{0,4}[!?.@#*$]?$`, 'i');
+      if (re.test(compact)) {
+        return { valid: false, error: 'Ce mot de passe repose sur un mot trop courant. Utilise une phrase ou une combinaison plus originale.' };
+      }
+    }
+    return { valid: true, error: '' };
+  }
+
+  function readLocalLoginGuardMap() {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(LOGIN_GUARD_STORAGE_KEY) : null;
+      return raw ? JSON.parse(raw) : {};
+    } catch { return {}; }
+  }
+
+  function writeLocalLoginGuardMap(map) {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(LOGIN_GUARD_STORAGE_KEY, JSON.stringify(map || {}));
+    } catch {}
+  }
+
+  function getLocalLoginLockStatus(email) {
+    const k = String(email || '__global__').trim().toLowerCase() || '__global__';
+    const map = readLocalLoginGuardMap();
+    const rec = map[k];
+    const now = Date.now();
+    if (!rec) return { locked: false, attempts: 0, retryAfterSec: 0, lockedUntilMs: 0 };
+    if (rec.lockedUntilMs && rec.lockedUntilMs > now) {
+      const sec = Math.max(1, Math.ceil((rec.lockedUntilMs - now) / 1000));
+      return { locked: true, attempts: rec.attempts || 5, retryAfterSec: sec, lockedUntilMs: rec.lockedUntilMs, message: `Trop de tentatives échouées. Patiente ${sec} seconde${sec > 1 ? 's' : ''} avant de réessayer.` };
+    }
+    if (rec.lastAttemptMs && (now - rec.lastAttemptMs) > 15 * 60 * 1000) {
+      delete map[k];
+      writeLocalLoginGuardMap(map);
+      return { locked: false, attempts: 0, retryAfterSec: 0, lockedUntilMs: 0 };
+    }
+    return { locked: false, attempts: rec.attempts || 0, retryAfterSec: 0, lockedUntilMs: 0 };
+  }
+
+  function bumpLocalLoginFailure(email, serverOverride = null) {
+    const k = String(email || '__global__').trim().toLowerCase() || '__global__';
+    const map = readLocalLoginGuardMap();
+    const now = Date.now();
+    const prev = map[k] || { attempts: 0, lockedUntilMs: 0, lastAttemptMs: 0 };
+    let attempts = (prev.lastAttemptMs && (now - prev.lastAttemptMs) > 15 * 60 * 1000) ? 1 : ((prev.attempts || 0) + 1);
+    let retryAfterSec = attempts >= 5 ? (attempts === 5 ? 20 : (attempts <= 7 ? 30 : 60)) : 0;
+    if (serverOverride && typeof serverOverride.attempts === 'number') {
+      attempts = Math.max(attempts, serverOverride.attempts);
+    }
+    if (serverOverride && serverOverride.retryAfterSec) {
+      retryAfterSec = Math.max(retryAfterSec, Number(serverOverride.retryAfterSec) || 0);
+    }
+    const lockedUntilMs = retryAfterSec > 0 ? (now + retryAfterSec * 1000) : 0;
+    map[k] = { attempts, lockedUntilMs, lastAttemptMs: now };
+    writeLocalLoginGuardMap(map);
+    return {
+      locked: retryAfterSec > 0,
+      attempts,
+      retryAfterSec,
+      lockedUntilMs,
+      message: retryAfterSec > 0 ? `Trop de tentatives échouées. Patiente ${retryAfterSec} seconde${retryAfterSec > 1 ? 's' : ''} avant de réessayer.` : ''
+    };
+  }
+
+  function clearLocalLoginGuard(email) {
+    const k = String(email || '__global__').trim().toLowerCase() || '__global__';
+    const map = readLocalLoginGuardMap();
+    delete map[k];
+    writeLocalLoginGuardMap(map);
+  }
+
+  function loadLocalDeletedCreationIds(uid) {
+    const set = new Set();
+    try {
+      const k = uid ? `nzembo_deleted_creations_${uid}` : 'nzembo_deleted_creations';
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(k) : null;
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) arr.forEach(x => x && set.add(String(x)));
+      }
+    } catch {}
+    return set;
+  }
+
+  function rememberLocalDeletedCreationIds(uid, ids = []) {
+    try {
+      const k = uid ? `nzembo_deleted_creations_${uid}` : 'nzembo_deleted_creations';
+      const set = loadLocalDeletedCreationIds(uid);
+      ids.forEach(x => x && set.add(String(x)));
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(k, JSON.stringify(Array.from(set).slice(-400)));
+      }
+    } catch {}
+  }
 
   function getBackendApiBase() {
     const env = getEnvConfig();
@@ -224,49 +376,25 @@
     }
   }
 
-  // Fetch moteur audio ultra-résilient :
-  // 1) Proxy backend Nzembo (/api/engine/* — zéro CORS, utilise clé serveur)
-  // 2) Hôtes API Suno directs (api.sunoapi.org / apibox.erweima.ai) avec clé Bearer
+  // Proxy backend sécurisé uniquement (/api/engine/*) : aucune clé API privée côté navigateur
   async function fetchAudioEngine(path, options = {}) {
-    const env = getEnvConfig();
-    const token = env.ENGINE_BEARER_TOKEN || DEFAULT_ENGINE_BEARER_TOKEN;
     const baseHeaders = { ...(options.headers || {}) };
     if (!baseHeaders['Content-Type'] && !(options.body instanceof FormData)) {
       baseHeaders['Content-Type'] = 'application/json';
     }
-    if (token && !baseHeaders['Authorization']) {
-      baseHeaders['Authorization'] = `Bearer ${token}`;
+    delete baseHeaders['Authorization'];
+    const userJwt = await getAccessToken();
+    if (userJwt) {
+      baseHeaders['Authorization'] = `Bearer ${userJwt}`;
     }
 
     const cleanPath = path.startsWith('/') ? path : `/${path}`;
-    const isBrowserHttp = (typeof window !== 'undefined' && window.location && /^https?:$/i.test(window.location.protocol));
-
-    // 1. Proxy Same-Origin Nzembo Backend (/api/engine/*)
-    if (isBrowserHttp) {
-      try {
-        const backendBase = getBackendApiBase();
-        const proxyOpts = { ...options, headers: { ...baseHeaders } };
-        if (!proxyOpts.signal && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-          proxyOpts.signal = AbortSignal.timeout(25000);
-        }
-        const serverRes = await fetch(`${backendBase}/api/engine${cleanPath}`, proxyOpts);
-        if (serverRes.ok || serverRes.status === 400 || serverRes.status === 422 || serverRes.status === 429) {
-          return serverRes;
-        }
-      } catch (e) {}
+    const backendBase = getBackendApiBase();
+    const proxyOpts = { ...options, headers: baseHeaders };
+    if (!proxyOpts.signal && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      proxyOpts.signal = AbortSignal.timeout(25000);
     }
-
-    // 2. Appel direct vers les hôtes Suno avec clé Bearer
-    const directOpts = { ...options, headers: { ...baseHeaders } };
-
-    try {
-      const directRes = await fetch(`${DIRECT_ENGINE_BASE}${cleanPath}`, directOpts);
-      if (directRes.ok || directRes.status === 400 || directRes.status === 429) {
-        return directRes;
-      }
-    } catch (e) {}
-
-    return await fetch(`${MIRROR_ENGINE_BASE}${cleanPath}`, directOpts);
+    return await fetch(`${backendBase}/api/engine${cleanPath}`, proxyOpts);
   }
 
   const LOCAL_ID_PREFIXES = ['task_', 'vid_', 'upload_', 'studio_', 'audio_', 'meta_', 'nz_', 'nz-', 'track_', 'temp_', 'local_'];
@@ -1070,13 +1198,24 @@
         } catch {}
       }
 
-      // Compléter / fusionner avec les créations de cet utilisateur exact enregistrées sur PostgreSQL Neon
+      // Compléter / fusionner avec les créations actives de cet utilisateur sur le backend + filtrer les éléments supprimés ou archivés
+      const serverDeletedSet = loadLocalDeletedCreationIds(effectiveUserId);
       try {
         const neonRes = await fetch(`${getBackendApiBase()}/api/songs/user/${encodeURIComponent(effectiveUserId)}`);
         const neonJson = await neonRes.json().catch(() => ({}));
+        if (neonRes.ok && Array.isArray(neonJson.deletedIds)) {
+          neonJson.deletedIds.forEach(did => did && serverDeletedSet.add(String(did)));
+        }
         if (neonRes.ok && Array.isArray(neonJson.songs)) {
           neonOk = true;
           const byId = new Map();
+          rows = rows.filter(r => {
+            if (!r) return false;
+            const meta = (r.metadata && typeof r.metadata === 'object') ? r.metadata : {};
+            if (r.archived || meta.archived) return false;
+            if (serverDeletedSet.has(String(r.id || '')) || (r.task_id && serverDeletedSet.has(String(r.task_id)))) return false;
+            return true;
+          });
           rows.forEach(r => {
             if (!r) return;
             if (r.id) byId.set(String(r.id), r);
@@ -1084,6 +1223,8 @@
           });
           for (const ns of neonJson.songs) {
             if (!ns || String(ns.user_id) !== String(effectiveUserId)) continue;
+            if (ns.archived || (ns.metadata && ns.metadata.archived)) continue;
+            if (serverDeletedSet.has(String(ns.id || '')) || (ns.task_id && serverDeletedSet.has(String(ns.task_id)))) continue;
             const nsMeta = (ns.metadata && typeof ns.metadata === 'object') ? ns.metadata : {};
             const existing = byId.get(String(ns.id)) || (ns.task_id ? byId.get(String(ns.task_id)) : null);
             const resolvedNeonCover = ns.cover_url || ns.album_cover || '';
@@ -1227,38 +1368,95 @@
 
     const allIds = Array.from(relatedIdSet).filter(Boolean);
     const authHeaders = await getSupabaseAuthHeaders();
+    const forceFlag = Boolean(options && options.force);
+    const archiveOnly = Boolean(options && options.archiveOnly);
+    const qs = new URLSearchParams();
+    if (uid) qs.set('userId', uid);
+    if (options && options.taskId) qs.set('taskId', String(options.taskId));
+    if (forceFlag) qs.set('force', '1');
+    if (archiveOnly) qs.set('archive', '1');
 
-    // 1. Purger côté serveur : Cloudflare R2 (audio, vidéo, pochette) + Neon (songs & explorer_posts) + Supabase creations
+    // 1. Purger côté serveur : Stockage média + Base de données + Explorer + Tombstone (ou archivage de secours)
     let backendResJson = null;
     try {
-      const resp = await fetch(`${getBackendApiBase()}/api/songs/${encodeURIComponent(creationId)}`, {
+      const resp = await fetch(`${getBackendApiBase()}/api/songs/${encodeURIComponent(creationId)}?${qs.toString()}`, {
         method: 'DELETE',
         headers: authHeaders,
         body: JSON.stringify({
           userId: uid,
           taskId: (options && options.taskId) || '',
           relatedIds: allIds,
-          mediaUrls
+          mediaUrls,
+          force: forceFlag,
+          archiveOnly
         })
       });
       backendResJson = await resp.json().catch(() => null);
     } catch {}
 
-    // 2. Garantir la suppression définitive côté Supabase (par id ET par task_id pour éviter toute réapparition après rechargement)
-    if (!sb) return Boolean(!backendResJson || backendResJson.success !== false);
-    try {
-      let q1 = sb.from('creations').delete().in('id', allIds);
-      if (uid && /^[0-9a-f-]{36}$/i.test(uid)) q1 = q1.eq('user_id', uid);
-      const { error: err1 } = await q1;
-
-      let q2 = sb.from('creations').delete().in('task_id', allIds);
-      if (uid && /^[0-9a-f-]{36}$/i.test(uid)) q2 = q2.eq('user_id', uid);
-      const { error: err2 } = await q2;
-
-      return !err1 && !err2;
-    } catch (e) {
-      return Boolean(backendResJson && backendResJson.success);
+    const wasArchivedFallback = Boolean(backendResJson && backendResJson.archived);
+    if (!wasArchivedFallback && !archiveOnly) {
+      rememberLocalDeletedCreationIds(uid, allIds);
     }
+
+    // 2. Garantir la suppression ou l'archivage dans Supabase (par id ET par task_id)
+    if (sb && !archiveOnly && !wasArchivedFallback) {
+      try {
+        let q1 = sb.from('creations').delete().in('id', allIds);
+        if (uid && /^[0-9a-f-]{36}$/i.test(uid)) q1 = q1.eq('user_id', uid);
+        await q1;
+        let q2 = sb.from('creations').delete().in('task_id', allIds);
+        if (uid && /^[0-9a-f-]{36}$/i.test(uid)) q2 = q2.eq('user_id', uid);
+        await q2;
+      } catch {}
+    }
+
+    return backendResJson || { success: true, archived: wasArchivedFallback, permanent: !wasArchivedFallback };
+  }
+
+  async function archiveCreation(creationId, archived = true, taskId = '') {
+    if (!creationId) return { success: false };
+    const curUser = getCurrentUser();
+    const uid = (curUser && curUser.id) || '';
+    const authHeaders = await getSupabaseAuthHeaders();
+    try {
+      const res = await fetch(`${getBackendApiBase()}/api/songs/${encodeURIComponent(creationId)}/archive`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ userId: uid, archived: Boolean(archived), taskId })
+      });
+      return await res.json().catch(() => ({ success: res.ok, archived: Boolean(archived) }));
+    } catch {
+      return { success: false };
+    }
+  }
+
+  async function getArchivedCreations(userId = '') {
+    const sb = getSupabase();
+    const effectiveUserId = await resolveActiveUserId(userId, sb);
+    if (!effectiveUserId) return [];
+    try {
+      const res = await fetch(`${getBackendApiBase()}/api/songs/user/${encodeURIComponent(effectiveUserId)}?onlyArchived=1`);
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(json.songs)) {
+        return json.songs.map(ns => ({
+          id: ns.id,
+          userId: ns.user_id || effectiveUserId,
+          taskId: ns.task_id || ns.id,
+          title: ns.title || 'Création Nzembo',
+          style: ns.style || '',
+          toolCategory: ns.tool_category || 'generation',
+          audioUrl: ns.audio_url || '',
+          videoUrl: ns.video_url || '',
+          albumCover: ns.cover_url || ns.album_cover || '',
+          archived: true,
+          archivedAt: ns.archived_at || ns.updated_at || ns.created_at,
+          date: ns.created_at ? new Date(ns.created_at).toLocaleDateString('fr-FR') : 'Archivée',
+          createdAt: ns.created_at
+        }));
+      }
+    } catch {}
+    return [];
   }
 
   // Suivi des déductions par taskId pour éviter tout double débit ou double remboursement
@@ -1279,6 +1477,12 @@
     savePendingReferralCode: savePendingReferralCode,
     clearPendingReferralCode: clearPendingReferralCode,
     captureReferralCodeFromUrl: captureReferralCodeFromUrl,
+    validatePasswordStrength: validatePasswordStrength,
+    getLoginLockStatus: getLocalLoginLockStatus,
+    archiveCreation: archiveCreation,
+    getArchivedCreations: getArchivedCreations,
+    loadDeletedCreationIds: loadLocalDeletedCreationIds,
+    rememberDeletedCreationIds: rememberLocalDeletedCreationIds,
 
     getReferralStats: async function(userId = '') {
       try {
@@ -1347,6 +1551,7 @@
             id: userObj.id,
             email: userObj.email,
             name: userObj.name || '',
+            avatar_url: userObj.avatar_url || getSavedAvatarForUser(userObj.id) || '',
             referral_code: userObj.referral_code || '',
             referred_by: userObj.referral_code_used || null,
             isNewSignup: Boolean(isNewSignup),
@@ -1355,6 +1560,10 @@
         });
         const json = await res.json().catch(() => ({}));
         if (res.ok && json.success && json.user) {
+          if (json.user.avatar_url && !userObj.avatar_url) {
+            userObj.avatar_url = json.user.avatar_url;
+            saveLocalAvatarForUser(userObj.id, json.user.avatar_url);
+          }
           if (json.referralStats && typeof window !== 'undefined' && window.NzemboStore && typeof window.NzemboStore.get === 'function' && typeof window.NzemboStore.save === 'function') {
             try {
               const store = window.NzemboStore.get();
@@ -1567,6 +1776,7 @@
                 originalSongId: origKey,
                 userId: row.user_id || '',
                 artist: row.artist || 'Artiste Nzembo',
+                avatarUrl: meta.avatarUrl || meta.avatar_url || '',
                 title: row.title || 'Création Nzembo',
                 style: row.style || '',
                 styleKey: meta.styleKey || 'afrobeat',
@@ -1594,7 +1804,8 @@
       const payload = {
         ...post,
         userId: uid,
-        artist: (post.artist && post.artist !== 'Artiste Nzembo') ? post.artist : ((curUser && curUser.name) || post.artist || 'Artiste Nzembo')
+        artist: (post.artist && post.artist !== 'Artiste Nzembo') ? post.artist : ((curUser && curUser.name) || post.artist || 'Artiste Nzembo'),
+        avatarUrl: post.avatarUrl || post.avatar_url || (curUser && curUser.avatar_url) || getSavedAvatarForUser(uid) || ''
       };
       let json = null;
       try {
@@ -1860,9 +2071,38 @@
 
     login: async function(email, password) {
       email = (email || '').trim().toLowerCase();
-      password = (password || '').trim();
+      password = typeof password === 'string' ? password : '';
       if (!email) throw new Error('Renseigne ton adresse e-mail.');
-      if (!password) throw new Error('Renseigne ton mot de passe.');
+      if (!password || password.trim().length === 0) throw new Error('Renseigne ton mot de passe.');
+
+      // 1. Vérifier le verrouillage anti-force brute (5 tentatives échouées -> blocage temporaire)
+      const localLock = getLocalLoginLockStatus(email);
+      if (localLock.locked) {
+        const lockErr = new Error(localLock.message);
+        lockErr.isRateLimited = true;
+        lockErr.retryAfterSec = localLock.retryAfterSec;
+        lockErr.lockedUntilMs = localLock.lockedUntilMs;
+        throw lockErr;
+      }
+      try {
+        const chkRes = await fetch(`${getBackendApiBase()}/api/auth/login-guard/check`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email })
+        });
+        const chkJson = await chkRes.json().catch(() => ({}));
+        if (chkRes.status === 429 || chkJson.locked) {
+          const sec = Number(chkJson.retryAfterSec) || 20;
+          bumpLocalLoginFailure(email, { attempts: chkJson.attempts || 5, retryAfterSec: sec });
+          const lockErr = new Error(chkJson.error || chkJson.message || `Trop de tentatives échouées. Patiente ${sec} secondes avant de réessayer.`);
+          lockErr.isRateLimited = true;
+          lockErr.retryAfterSec = sec;
+          lockErr.lockedUntilMs = Date.now() + sec * 1000;
+          throw lockErr;
+        }
+      } catch (guardErr) {
+        if (guardErr && guardErr.isRateLimited) throw guardErr;
+      }
 
       clearPendingOtp();
       setUserOtpVerified(null);
@@ -1877,11 +2117,48 @@
       }
 
       if (error) {
-        throw new Error(formatAuthError(error, 'E-mail ou mot de passe incorrect.'));
+        let serverFail = null;
+        try {
+          const fRes = await fetch(`${getBackendApiBase()}/api/auth/login-guard/fail`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email })
+          });
+          serverFail = await fRes.json().catch(() => null);
+        } catch {}
+        const failState = bumpLocalLoginFailure(email, serverFail);
+        if (failState.locked || (serverFail && serverFail.locked)) {
+          const sec = Math.max(failState.retryAfterSec || 0, (serverFail && Number(serverFail.retryAfterSec)) || 0) || 20;
+          const lockErr = new Error((serverFail && (serverFail.error || serverFail.message)) || failState.message);
+          lockErr.isRateLimited = true;
+          lockErr.retryAfterSec = sec;
+          lockErr.lockedUntilMs = Date.now() + sec * 1000;
+          throw lockErr;
+        }
+        const rem = Math.max(0, 5 - (failState.attempts || 1));
+        const baseMsg = formatAuthError(error, 'E-mail ou mot de passe incorrect.');
+        const hint = rem > 0 && rem <= 2 ? ` (${rem} tentative${rem > 1 ? 's' : ''} restante${rem > 1 ? 's' : ''})` : '';
+        throw new Error(baseMsg + hint);
       }
 
       const authUser = data && data.user;
       if (!authUser) throw new Error("Aucune session utilisateur retournée.");
+
+      // Réinitialiser le compteur d'échecs + synchroniser le hachage Argon2id côté serveur
+      clearLocalLoginGuard(email);
+      try {
+        const hdrs = await getSupabaseAuthHeaders();
+        fetch(`${getBackendApiBase()}/api/auth/login-guard/reset`, {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({ email })
+        }).catch(() => {});
+        fetch(`${getBackendApiBase()}/api/auth/password/hash-sync`, {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({ password, enforcePolicy: false })
+        }).catch(() => {});
+      } catch {}
 
       setUserOtpVerified(authUser.id);
 
@@ -1936,12 +2213,13 @@
     register: async function(name, email, password, referralCodeUsed = '') {
       name = (name || '').trim();
       email = (email || '').trim().toLowerCase();
-      password = (password || '').trim();
+      password = typeof password === 'string' ? password : '';
       const resolvedRefInput = normalizeReferralCode(referralCodeUsed || getPendingReferralCode());
 
       if (!name) throw new Error('Renseigne ton nom complet.');
       if (!email || !email.includes('@')) throw new Error('Renseigne une adresse e-mail valide.');
-      if (!password || password.length < 6) throw new Error('Le mot de passe doit comporter au moins 6 caractères.');
+      const pwdCheck = validatePasswordStrength(password);
+      if (!pwdCheck.valid) throw new Error(pwdCheck.error);
 
       clearPendingOtp();
       setUserOtpVerified(null);
@@ -2051,6 +2329,14 @@
 
       clearPendingReferralCode();
       setCurrentUser(userObj);
+      try {
+        const hdrs = await getSupabaseAuthHeaders();
+        fetch(`${getBackendApiBase()}/api/auth/password/hash-sync`, {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({ password, enforcePolicy: true })
+        }).catch(() => {});
+      } catch {}
       return userObj;
     },
 
@@ -2075,9 +2361,10 @@
     },
 
     updateUserPassword: async function(newPassword) {
-      newPassword = (newPassword || '').trim();
-      if (!newPassword || newPassword.length < 6) {
-        throw new Error('Le mot de passe doit comporter au moins 6 caractères.');
+      newPassword = typeof newPassword === 'string' ? newPassword : '';
+      const pwdCheck = validatePasswordStrength(newPassword);
+      if (!pwdCheck.valid) {
+        throw new Error(pwdCheck.error);
       }
       const sb = getSupabaseOrThrow();
       const { data, error } = await sb.auth.updateUser({ password: newPassword });
@@ -2087,6 +2374,14 @@
         }
         throw new Error(formatAuthError(error, 'Impossible de mettre à jour le mot de passe, réessaie.'));
       }
+      try {
+        const hdrs = await getSupabaseAuthHeaders();
+        fetch(`${getBackendApiBase()}/api/auth/password/hash-sync`, {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({ password: newPassword, enforcePolicy: true })
+        }).catch(() => {});
+      } catch {}
       if (data && data.user) await this.refreshUserData();
       return { success: true };
     },
@@ -2282,18 +2577,51 @@
       return [];
     },
 
-    deleteNotification: async function(notificationId, dedupeKey = '') {
+    fetchArchivedNotifications: async function(userId = '') {
+      try {
+        const u = userId || (getCurrentUser() && getCurrentUser().id) || '';
+        const headers = await getSupabaseAuthHeaders();
+        const res = await fetch(`${getBackendApiBase()}/api/notifications?userId=${encodeURIComponent(u)}&archived=1`, { headers });
+        const json = await res.json().catch(() => ({}));
+        if (res.ok && json.success && Array.isArray(json.notifications)) {
+          return json.notifications.filter(n => n && !n.is_error && String(n.category || '').toLowerCase() !== 'error');
+        }
+      } catch {}
+      return [];
+    },
+
+    archiveNotification: async function(notificationId, archived = true) {
       try {
         const u = getCurrentUser();
         const uid = (u && u.id) || '';
         const headers = await getSupabaseAuthHeaders();
+        const res = await fetch(`${getBackendApiBase()}/api/notifications/${encodeURIComponent(String(notificationId || ''))}/archive`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ userId: uid, archived: Boolean(archived) })
+        });
+        return await res.json().catch(() => ({ success: res.ok, archived: Boolean(archived) }));
+      } catch {
+        return { success: false };
+      }
+    },
+
+    deleteNotification: async function(notificationId, dedupeKey = '', meta = {}) {
+      try {
+        const u = getCurrentUser();
+        const uid = (u && u.id) || '';
+        const headers = await getSupabaseAuthHeaders();
+        const title = (meta && meta.title) ? String(meta.title) : '';
+        const content = (meta && meta.content) ? String(meta.content) : '';
         const qs = new URLSearchParams();
         if (uid) qs.set('userId', uid);
         if (dedupeKey) qs.set('dedupeKey', dedupeKey);
+        if (title) qs.set('title', title);
+        if (content) qs.set('content', content);
         const res = await fetch(`${getBackendApiBase()}/api/notifications/${encodeURIComponent(String(notificationId || ''))}?${qs.toString()}`, {
           method: 'DELETE',
           headers,
-          body: JSON.stringify({ userId: uid, dedupeKey })
+          body: JSON.stringify({ userId: uid, dedupeKey, title, content })
         });
         return await res.json().catch(() => ({ success: res.ok }));
       } catch {
@@ -3084,8 +3412,6 @@
         throw new Error('Fichier audio vide ou illisible. Réessaie avec un autre fichier.');
       }
 
-      const env = getEnvConfig();
-      const token = env.ENGINE_BEARER_TOKEN;
       const safeName = ensureAudioFileName(fileName || (fileOrBlob && fileOrBlob.name), fileOrBlob);
       const mimeType = resolveUploadMimeType(fileOrBlob, safeName);
       const requireRemoteUrl = options.requireRemoteUrl !== false;
@@ -3113,22 +3439,21 @@
           }
         } catch {}
 
-        const isBrowserHttp = (typeof window !== 'undefined' && window.location && /^https?:$/i.test(window.location.protocol));
-
-        // A. Stockage Cloudflare R2 (audios/{user_id}/...)
+        // A. Stockage serveur sécurisé (URL présignée / upload serveur)
         try {
           const r2Url = await uploadMediaToR2(uploadBlob, candidateName, 'audio');
           if (r2Url && /^https?:\/\//i.test(r2Url)) return r2Url;
         } catch {}
 
-        // C. Proxy Backend Same-Origin Base64 (zéro CORS en production HTTPS)
-        if (isBrowserHttp && (!uploadBlob.size || uploadBlob.size <= 4 * 1024 * 1024)) {
+        // B. Proxy Backend Same-Origin Base64 (aucune clé API ni appel externe direct depuis le navigateur)
+        if (!uploadBlob.size || uploadBlob.size <= 10 * 1024 * 1024) {
           try {
             const b64 = await toBase64DataUrl(uploadBlob, candidateMime);
             if (b64) {
+              const authHeaders = await getSupabaseAuthHeaders();
               const rSrv = await fetch(`${getBackendApiBase()}/api/engine/upload-base64`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: authHeaders,
                 body: JSON.stringify({ base64Data: b64, uploadPath: 'nzembo/audio', fileName: `${Date.now()}_${candidateName}` })
               });
               const jSrv = await rSrv.json().catch(() => ({}));
@@ -3136,40 +3461,6 @@
               if (rSrv.ok && dlSrv && /^https?:\/\//i.test(dlSrv)) return dlSrv;
             }
           } catch {}
-        }
-
-        // D. Upload direct Stream / Base64
-        if (token) {
-          try {
-            const fd = new FormData();
-            fd.append('file', uploadBlob, candidateName);
-            fd.append('uploadPath', 'nzembo/audio');
-            fd.append('fileName', `${Date.now()}_${candidateName}`);
-            const res = await fetch(`${FILE_UPLOAD_BASE}/file-stream-upload`, {
-              method: 'POST',
-              headers: { 'Authorization': `Bearer ${token}` },
-              body: fd
-            });
-            const json = await res.json().catch(() => ({}));
-            const dlUrl = json && (json.downloadUrl || json.url || (json.data && (json.data.downloadUrl || json.data.fileUrl || json.data.url)));
-            if (res.ok && dlUrl && /^https?:\/\//i.test(dlUrl)) return dlUrl;
-          } catch {}
-
-          if (!uploadBlob.size || uploadBlob.size <= 10 * 1024 * 1024) {
-            try {
-              const b64 = await toBase64DataUrl(uploadBlob, candidateMime);
-              if (b64) {
-                const resB64 = await fetch(`${FILE_UPLOAD_BASE}/file-base64-upload`, {
-                  method: 'POST',
-                  headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ base64Data: b64, uploadPath: 'nzembo/audio', fileName: `${Date.now()}_${candidateName}` })
-                });
-                const jB64 = await resB64.json().catch(() => ({}));
-                const dlB64 = jB64 && (jB64.downloadUrl || jB64.url || (jB64.data && (jB64.data.downloadUrl || jB64.data.fileUrl || jB64.data.url)));
-                if (resB64.ok && dlB64 && /^https?:\/\//i.test(dlB64)) return dlB64;
-              }
-            } catch {}
-          }
         }
         return null;
       }
@@ -3249,9 +3540,16 @@
       setCurrentUser({ ...current, avatar_url: finalAvatarUrl });
       const sb = getSupabase();
       if (sb && userId && /^[0-9a-f-]{36}$/i.test(String(userId))) {
-        try { await sb.from('profiles').update({ avatar_url: finalAvatarUrl }).eq('id', userId); } catch {}
         try { await sb.auth.updateUser({ data: { avatar_url: finalAvatarUrl } }); } catch {}
       }
+      try {
+        const hdrs = await getSupabaseAuthHeaders();
+        await fetch(`${getBackendApiBase()}/api/users/avatar`, {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({ userId, avatarUrl: finalAvatarUrl })
+        });
+      } catch {}
       return finalAvatarUrl;
     },
 

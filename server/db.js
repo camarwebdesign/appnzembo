@@ -53,6 +53,8 @@ async function initDb() {
     ALTER TABLE users ALTER COLUMN credits SET DEFAULT 0;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by VARCHAR(120);
     ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_credits INT DEFAULT 0;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT DEFAULT '';
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS encrypted_meta TEXT DEFAULT '';
 
     CREATE TABLE IF NOT EXISTS songs (
       id VARCHAR(120) PRIMARY KEY,
@@ -92,6 +94,23 @@ async function initDb() {
     ALTER TABLE songs ADD COLUMN IF NOT EXISTS prompt TEXT;
     ALTER TABLE songs ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb;
     ALTER TABLE songs ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+    ALTER TABLE songs ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE songs ADD COLUMN IF NOT EXISTS archived_at TIMESTAMP DEFAULT NULL;
+
+    CREATE TABLE IF NOT EXISTS deleted_creations (
+      id VARCHAR(160) PRIMARY KEY,
+      user_id VARCHAR(120) DEFAULT '',
+      task_id VARCHAR(160) DEFAULT '',
+      deleted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_deleted_creations_user ON deleted_creations (user_id);
+
+    CREATE TABLE IF NOT EXISTS auth_login_attempts (
+      attempt_key VARCHAR(200) PRIMARY KEY,
+      attempts INT NOT NULL DEFAULT 0,
+      locked_until TIMESTAMP DEFAULT NULL,
+      last_attempt_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
 
     CREATE TABLE IF NOT EXISTS transactions (
       id VARCHAR(120) PRIMARY KEY,
@@ -210,6 +229,8 @@ async function initDb() {
 
     ALTER TABLE user_notifications ADD COLUMN IF NOT EXISTS dedupe_key VARCHAR(200) DEFAULT NULL;
     ALTER TABLE user_notifications ADD COLUMN IF NOT EXISTS deleted_by JSONB NOT NULL DEFAULT '[]'::jsonb;
+    ALTER TABLE user_notifications ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE user_notifications ADD COLUMN IF NOT EXISTS archived_at TIMESTAMP DEFAULT NULL;
 
     CREATE TABLE IF NOT EXISTS admin_incidents (
       id VARCHAR(120) PRIMARY KEY,
@@ -270,6 +291,8 @@ async function initDb() {
     ALTER TABLE explorer_posts ADD COLUMN IF NOT EXISTS tool_category VARCHAR(60) DEFAULT 'generation';
     ALTER TABLE explorer_posts ADD COLUMN IF NOT EXISTS video_url TEXT DEFAULT '';
     ALTER TABLE explorer_posts ADD COLUMN IF NOT EXISTS cover_url TEXT DEFAULT '';
+    ALTER TABLE explorer_posts ADD COLUMN IF NOT EXISTS avatar_url TEXT DEFAULT '';
+    ALTER TABLE withdrawals ALTER COLUMN method TYPE TEXT;
 
     CREATE INDEX IF NOT EXISTS idx_payment_tx_session ON payment_transactions (checkout_session_id);
     CREATE INDEX IF NOT EXISTS idx_payment_tx_payment ON payment_transactions (saspay_payment_id);

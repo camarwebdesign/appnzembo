@@ -4,7 +4,54 @@
 (function () {
   const STORAGE_KEY = 'nzembo_live_data_v5';
   const LEGACY_KEYS = ['nzembo_live_data_v4', 'nzembo_live_data_v3'];
+  const DELETED_NOTIFS_KEY = 'nzembo_deleted_notifs_v1';
   const EVENT_CHANNEL = 'nzembo_channel_v5';
+  const VENDOR_RE = /\b(?:saspay|paytabs|suno(?:\s*api)?|musicgpt|supabase|cloudflare|r2|neon(?:\s*db)?|postgres(?:ql)?|resend|redpanda(?:ai)?|erweima|vercel)\b/gi;
+
+  function sanitizeNotifText(text, fallback = '') {
+    const raw = String(text || '').trim();
+    if (!raw) return fallback;
+    const cleaned = raw
+      .replace(/\s*\(\s*(?:ord_[a-z0-9-]+|TX-[a-z0-9-]+)\s*\)/gi, '')
+      .replace(/\s*[-–—]\s*(?:SasPay|PayTabs|Cloudflare\s*R2|Supabase|Neon|Suno)\b/gi, '')
+      .replace(VENDOR_RE, '')
+      .replace(/\(\s*\)/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .replace(/\s+([.,!?;:])/g, '$1')
+      .trim();
+    return cleaned || fallback;
+  }
+
+  function loadDeletedNotifKeys() {
+    const set = new Set();
+    try {
+      const rawLocal = localStorage.getItem(DELETED_NOTIFS_KEY);
+      if (rawLocal) {
+        const parsed = JSON.parse(rawLocal);
+        if (Array.isArray(parsed)) parsed.forEach(x => x && set.add(String(x)));
+      }
+      const rawSess = sessionStorage.getItem('nzembo_pending_del_notifs');
+      if (rawSess) {
+        const parsed = JSON.parse(rawSess);
+        if (Array.isArray(parsed)) parsed.forEach(x => x && set.add(String(x)));
+      }
+    } catch (e) {}
+    return set;
+  }
+
+  function rememberDeletedNotif(msg) {
+    if (!msg) return;
+    try {
+      const set = loadDeletedNotifKeys();
+      if (msg.id) set.add(String(msg.id));
+      if (msg.dedupeKey) set.add(String(msg.dedupeKey));
+      const sig = `${String(msg.title || '').trim().toLowerCase()}|${String(msg.content || '').trim().toLowerCase()}`;
+      if (sig !== '|') set.add(`sig:${sig}`);
+      const arr = Array.from(set).slice(-300);
+      localStorage.setItem(DELETED_NOTIFS_KEY, JSON.stringify(arr));
+      sessionStorage.setItem('nzembo_pending_del_notifs', JSON.stringify(arr));
+    } catch (e) {}
+  }
 
   // Purger les anciens caches contenant des données fictives
   try {
@@ -145,8 +192,24 @@
       storeData.userAccount = JSON.parse(JSON.stringify(defaultData.userAccount));
     }
     if (!Array.isArray(storeData.messages)) storeData.messages = [];
-    // Toujours purger toute erreur/incident technique de la boîte utilisateur (réservé à l'administration)
-    storeData.messages = storeData.messages.filter((m) => m && !m.isError && String(m.category || '').toLowerCase() !== 'error');
+    const deletedSet = loadDeletedNotifKeys();
+    // Toujours purger toute erreur/incident technique, les éléments supprimés/archivés, et nettoyer tout nom de prestataire
+    storeData.messages = storeData.messages
+      .filter((m) => {
+        if (!m || m.isError || String(m.category || '').toLowerCase() === 'error' || m.archived) return false;
+        const mId = String(m.id || '');
+        const mDed = String(m.dedupeKey || '');
+        const sig = `sig:${String(m.title || '').trim().toLowerCase()}|${String(m.content || '').trim().toLowerCase()}`;
+        if ((mId && deletedSet.has(mId)) || (mDed && deletedSet.has(mDed)) || (sig !== 'sig:|' && deletedSet.has(sig))) return false;
+        return true;
+      })
+      .map((m) => ({
+        ...m,
+        title: sanitizeNotifText(m.title, 'Notification'),
+        subject: sanitizeNotifText(m.subject, ''),
+        content: sanitizeNotifText(m.content, sanitizeNotifText(m.title, 'Notification')),
+        categoryLabel: sanitizeNotifText(m.categoryLabel, 'Notification')
+      }));
     if (!Array.isArray(storeData.users)) storeData.users = [];
     if (!Array.isArray(storeData.transactions)) storeData.transactions = [];
     if (!Array.isArray(storeData.withdrawals)) storeData.withdrawals = [];
@@ -232,8 +295,8 @@
     addUserInboxNotification: function({ id = '', title, subject = '', content = '', category = 'info', categoryLabel = 'Notification', badgeColor = '', target = '', dedupeKey = '', playSound = true, chimeType = 'default' } = {}) {
       const data = loadStore();
       const targetId = target || (data.userAccount && data.userAccount.id) || 'all';
-      const cleanTitle = String(title || 'Notification Nzembo').trim();
-      const cleanContent = String(content || cleanTitle).trim();
+      const cleanTitle = sanitizeNotifText(title, 'Notification Nzembo');
+      const cleanContent = sanitizeNotifText(content, cleanTitle);
       if (!cleanContent) return null;
 
       const normTitle = cleanTitle.toLowerCase().replace(/\s+/g, ' ');
@@ -323,14 +386,7 @@
       const hadExisting = (data.messages || []).length > 0;
       const prevMessages = Array.isArray(data.messages) ? data.messages : [];
 
-      let pendingDel = new Set();
-      try {
-        const raw = sessionStorage.getItem('nzembo_pending_del_notifs');
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed)) pendingDel = new Set(parsed.map(String));
-        }
-      } catch (e) {}
+      const pendingDel = loadDeletedNotifKeys();
 
       const prevById = new Map();
       const prevByDedupe = new Map();
@@ -350,15 +406,14 @@
       let addedUnread = 0;
 
       for (const r of remoteList) {
-        if (!r || !r.id) continue;
+        if (!r || !r.id || r.archived) continue;
         if (r.is_error || r.isError || String(r.category || '').toLowerCase() === 'error') continue;
         const rId = String(r.id);
         const rDedupe = String(r.dedupe_key || r.dedupeKey || '').trim();
-        if (pendingDel.has(rId) || (rDedupe && pendingDel.has(rDedupe))) continue;
-
-        const rTitle = String(r.title || 'Message Nzembo').trim();
-        const rContent = String(r.content || '').trim();
+        const rTitle = sanitizeNotifText(r.title, 'Message Nzembo');
+        const rContent = sanitizeNotifText(r.content, rTitle);
         const textSig = `${rTitle.toLowerCase()}|${rContent.toLowerCase()}`;
+        if (pendingDel.has(rId) || (rDedupe && pendingDel.has(rDedupe)) || (textSig !== '|' && pendingDel.has(`sig:${textSig}`))) continue;
 
         if (seenIds.has(rId)) continue;
         if (rDedupe && seenDedupe.has(rDedupe)) continue;
@@ -524,19 +579,29 @@
 
     deleteMessage: function (messageId) {
       const data = loadStore();
-      const idx = data.messages.findIndex((m) => m && m.id === messageId);
+      const idx = data.messages.findIndex((m) => m && String(m.id) === String(messageId));
       if (idx !== -1) {
         const removed = data.messages[idx];
         data.messages.splice(idx, 1);
-        try {
-          const raw = sessionStorage.getItem('nzembo_pending_del_notifs');
-          const arr = raw ? JSON.parse(raw) : [];
-          if (removed.id) arr.push(String(removed.id));
-          if (removed.dedupeKey) arr.push(String(removed.dedupeKey));
-          sessionStorage.setItem('nzembo_pending_del_notifs', JSON.stringify(Array.from(new Set(arr)).slice(-150)));
-        } catch (e) {}
+        rememberDeletedNotif(removed);
         saveStore(data);
         return removed;
+      }
+      rememberDeletedNotif({ id: String(messageId) });
+      return false;
+    },
+
+    archiveMessage: function (messageId) {
+      const data = loadStore();
+      const idx = data.messages.findIndex((m) => m && String(m.id) === String(messageId));
+      if (idx !== -1) {
+        const archived = { ...data.messages[idx], archived: true, archivedAtMs: Date.now() };
+        data.messages.splice(idx, 1);
+        if (!Array.isArray(data.archivedMessages)) data.archivedMessages = [];
+        data.archivedMessages.unshift(archived);
+        data.archivedMessages = data.archivedMessages.slice(0, 80);
+        saveStore(data);
+        return archived;
       }
       return false;
     },
@@ -544,15 +609,7 @@
     clearAllMessages: function () {
       const data = loadStore();
       const removed = Array.isArray(data.messages) ? [...data.messages] : [];
-      try {
-        const raw = sessionStorage.getItem('nzembo_pending_del_notifs');
-        const arr = raw ? JSON.parse(raw) : [];
-        removed.forEach((m) => {
-          if (m && m.id) arr.push(String(m.id));
-          if (m && m.dedupeKey) arr.push(String(m.dedupeKey));
-        });
-        sessionStorage.setItem('nzembo_pending_del_notifs', JSON.stringify(Array.from(new Set(arr)).slice(-200)));
-      } catch (e) {}
+      removed.forEach((m) => rememberDeletedNotif(m));
       data.messages = [];
       saveStore(data);
       return removed;

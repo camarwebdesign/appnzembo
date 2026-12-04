@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>404 — Page introuvable | Nzembo</title>
+  <meta name="robots" content="noindex, follow">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#FAFAF7">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0E1B17">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <script>
+    (function(){try{var s=localStorage.getItem('nzembo_theme')||localStorage.getItem('nzembo_theme_mode');if(s==='dark'||(!s&&window.matchMedia('(prefers-color-scheme: dark)').matches)){document.documentElement.classList.add('dark');}}catch(e){}})();
+  </script>
+  <style>
+    :root{--bg:#FAFAF7;--surface:#FFFFFF;--border:#E4E7E1;--text:#13261F;--muted:#5B6B63;--accent:#E8A317;--accent-hover:#D4920F;--on-accent:#1B1405;--soft:rgba(232,163,23,.14);--track:#EEF1EA;}
+    html.dark{--bg:#0E1B17;--surface:#16271F;--border:#243A30;--text:#F3EFE4;--muted:#9DB0A6;--accent:#F5B83D;--accent-hover:#E5A72B;--on-accent:#1B1405;--soft:rgba(245,184,61,.14);--track:#2A4136;}
+    *{box-sizing:border-box;margin:0;padding:0;}
+    body{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:var(--bg);color:var(--text);font-family:'Figtree',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;-webkit-font-smoothing:antialiased;}
+    .card{width:100%;max-width:480px;background:var(--surface);border:1px solid var(--border);border-radius:24px;padding:40px 32px;text-align:center;box-shadow:0 20px 50px rgba(14,27,23,.08);}
+    .brand{display:inline-flex;align-items:center;gap:10px;text-decoration:none;color:var(--text);margin-bottom:28px;}
+    .brand-icon{width:40px;height:40px;border-radius:12px;background:#0E1B17;border:1px solid rgba(245,184,61,.35);display:flex;align-items:center;justify-content:center;}
+    .brand-name{font-size:20px;font-weight:800;letter-spacing:-.02em;}
+    .code-badge{display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;background:var(--soft);color:var(--accent);font-size:12px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;margin-bottom:16px;}
+    .code-num{font-size:68px;line-height:1;font-weight:800;letter-spacing:-.04em;color:var(--text);margin-bottom:12px;}
+    .code-num span{color:var(--accent);}
+    h1{font-size:22px;font-weight:800;letter-spacing:-.02em;margin-bottom:10px;}
+    p{font-size:14px;line-height:1.6;color:var(--muted);margin-bottom:28px;}
+    .actions{display:flex;flex-wrap:wrap;gap:10px;justify-content:center;}
+    .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:12px 22px;border-radius:12px;font-size:14px;font-weight:700;text-decoration:none;cursor:pointer;border:none;transition:transform .15s ease,background-color .15s ease;}
+    .btn:active{transform:scale(.98);}
+    .btn-primary{background:var(--accent);color:var(--on-accent);}
+    .btn-primary:hover{background:var(--accent-hover);}
+    .btn-secondary{background:var(--track);color:var(--text);border:1px solid var(--border);}
+    .btn-secondary:hover{opacity:.9;}
+    .wave{display:flex;align-items:center;justify-content:center;gap:5px;margin:0 auto 20px;height:36px;}
+    .wave span{width:5px;border-radius:99px;background:var(--accent);opacity:.85;}
+    .wave span:nth-child(1){height:14px;}.wave span:nth-child(2){height:26px;}.wave span:nth-child(3){height:34px;}.wave span:nth-child(4){height:20px;}.wave span:nth-child(5){height:12px;}
+    .foot{margin-top:24px;font-size:12px;color:var(--muted);}
+  </style>
+</head>
+<body>
+  <main class="card" role="main">
+    <a class="brand" href="/" aria-label="Nzembo Accueil">
+      <span class="brand-icon" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+          <rect x="4" y="8" width="3" height="8" rx="1.5" fill="#F5B83D"/>
+          <rect x="10.5" y="4" width="3" height="16" rx="1.5" fill="#F5B83D"/>
+          <rect x="17" y="7" width="3" height="10" rx="1.5" fill="#F5B83D"/>
+        </svg>
+      </span>
+      <span class="brand-name">Nzembo</span>
+    </a>
+
+    <div class="wave" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+    <div class="code-badge">Erreur 404</div>
+    <div class="code-num">4<span>0</span>4</div>
+    <h1>Page introuvable</h1>
+    <p>Cette note n'existe pas ou a été déplacée. Retourne sur le studio Nzembo pour retrouver tes créations et composer ta musique.</p>
+
+    <div class="actions">
+      <a class="btn btn-primary" href="/">
+        <svg width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.4"><path stroke-linecap="round" stroke-linejoin="round" d="M3 12l9-9 9 9M5 10v10a1 1 0 001 1h3m10-11v10a1 1 0 01-1 1h-3m-6 0v-6h6v6"/></svg>
+        Retour à l'accueil
+      </a>
+      <button type="button" class="btn btn-secondary" onclick="if(history.length>1){history.back();}else{location.href='/';}">Page précédente</button>
+    </div>
+    <p class="foot">Nzembo Studio</p>
+  </main>
+</body>
+</html>

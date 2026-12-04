@@ -22,7 +22,7 @@ async function sendAppView(req, res) {
   }
 }
 
-// Endpoint client env.local.js (sert le fichier local en dev, ou expose la config publique depuis process.env en production)
+// Endpoint client env.local.js (expose UNIQUEMENT la config publique — aucune clé API secrète côté navigateur)
 app.get('/env.local.js', (_req, res) => {
   const localEnvFile = path.join(PUBLIC_DIR, 'env.local.js');
   if (fs.existsSync(localEnvFile)) {
@@ -30,15 +30,8 @@ app.get('/env.local.js', (_req, res) => {
   }
   const clientEnv = {
     BACKEND_URL: (process.env.BACKEND_URL || '').trim(),
-    SUPABASE_URL: (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://xmkdtbwurwtigkdjehhz.supabase.co').trim(),
-    SUPABASE_ANON_KEY: (process.env.SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inhta2R0Ynd1cnd0aWdrZGplaGh6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQzMzU2NTEsImV4cCI6MjEwOTkxMTY1MX0.Yt9RqMgyHgQIbqK7SHZRgaAgltjQELZtylqGc1kM--Y').trim(),
-    ENGINE_BEARER_TOKEN: (
-      process.env.ENGINE_BEARER_TOKEN ||
-      process.env.NEXT_PUBLIC_ENGINE_BEARER_TOKEN ||
-      process.env.SUNO_BEARER_TOKEN ||
-      process.env.SUNO_API_KEY ||
-      '6114d500a8a51a212812c2d3832d5dc5'
-    ).trim()
+    SUPABASE_URL: (process.env.SUPABASE_URL || 'https://xmkdtbwurwtigkdjehhz.supabase.co').trim(),
+    SUPABASE_ANON_KEY: (process.env.SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inhta2R0Ynd1cnd0aWdrZGplaGh6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQzMzU2NTEsImV4cCI6MjEwOTkxMTY1MX0.Yt9RqMgyHgQIbqK7SHZRgaAgltjQELZtylqGc1kM--Y').trim()
   };
   res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
@@ -145,13 +138,20 @@ app.get(['/sitemap.xml', '/api/sitemap.xml'], async (_req, res) => {
 });
 
 app.use(express.static(PUBLIC_DIR, { index: false }));
+app.get(['/offline', '/offline.html'], (_req, res) => {
+  return res.sendFile(path.join(PUBLIC_DIR, 'offline.html'));
+});
+app.get(['/404', '/404.html'], (_req, res) => {
+  return res.status(404).sendFile(path.join(PUBLIC_DIR, '404.html'));
+});
 app.get(['/', '/explorer', '/tarifs', '/studio', '/decouvrir', '/auth/callback', '/callback', '/app', '/app/*', '/invite', '/invite/*', '/share', '/share/*'], sendAppView);
 
-app.get('*', (req, res, next) => {
-  if (!req.path.startsWith('/api/') && !path.extname(req.path)) {
-    return sendAppView(req, res);
+// Page 404 personnalisée Nzembo pour toute route inconnue
+app.use((req, res) => {
+  if (req.path.startsWith('/api/')) {
+    return res.status(404).json({ success: false, error: 'Route API introuvable.' });
   }
-  return next();
+  return res.status(404).sendFile(path.join(PUBLIC_DIR, '404.html'));
 });
 
 if (require.main === module) {

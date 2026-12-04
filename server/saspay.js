@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const tls = require('tls');
 const { pool, query } = require('./db');
 const { renderPaymentReceiptEmailHtml, sendNzemboEmail } = require('./emails');
+const { buildCreditAddedNotification } = require('./security');
 
 if (typeof tls.getCACertificates === 'function' && typeof tls.setDefaultCACertificates === 'function') {
   try {
@@ -19,16 +20,16 @@ const SUPPORTED_CURRENCIES = {
   CDF: { name: 'Franc Congolais (RDC)', country: 'CD', symbol: 'CDF', decimals: 0 },
   EUR: { name: 'Euro (Zone Euro)', country: 'FR', symbol: '€', decimals: 2 },
   GBP: { name: 'Livre Sterling (UK)', country: 'GB', symbol: '£', decimals: 2 },
-  AED: { name: 'Dirham des Émirats (SasPay)', country: 'AE', symbol: 'AED', decimals: 2 },
-  SAR: { name: 'Riyal saoudien (SasPay)', country: 'SA', symbol: 'SAR', decimals: 2 },
-  BHD: { name: 'Dinar bahreïni (SasPay)', country: 'BH', symbol: 'BHD', decimals: 3 },
-  OMR: { name: 'Rial omanais (SasPay)', country: 'OM', symbol: 'OMR', decimals: 3 },
-  KWD: { name: 'Dinar koweïtien (SasPay)', country: 'KW', symbol: 'KWD', decimals: 3 },
-  JOD: { name: 'Dinar jordanien (SasPay)', country: 'JO', symbol: 'JOD', decimals: 3 },
-  IQD: { name: 'Dinar irakien (SasPay)', country: 'IQ', symbol: 'IQD', decimals: 0 },
-  EGP: { name: 'Livre égyptienne (SasPay)', country: 'EG', symbol: 'EGP', decimals: 2 },
-  ILS: { name: 'Shekel israélien (SasPay)', country: 'IL', symbol: '₪', decimals: 2 },
-  QAR: { name: 'Riyal qatari (SasPay)', country: 'QA', symbol: 'QAR', decimals: 2 },
+  AED: { name: 'Dirham des Émirats', country: 'AE', symbol: 'AED', decimals: 2 },
+  SAR: { name: 'Riyal saoudien', country: 'SA', symbol: 'SAR', decimals: 2 },
+  BHD: { name: 'Dinar bahreïni', country: 'BH', symbol: 'BHD', decimals: 3 },
+  OMR: { name: 'Rial omanais', country: 'OM', symbol: 'OMR', decimals: 3 },
+  KWD: { name: 'Dinar koweïtien', country: 'KW', symbol: 'KWD', decimals: 3 },
+  JOD: { name: 'Dinar jordanien', country: 'JO', symbol: 'JOD', decimals: 3 },
+  IQD: { name: 'Dinar irakien', country: 'IQ', symbol: 'IQD', decimals: 0 },
+  EGP: { name: 'Livre égyptienne', country: 'EG', symbol: 'EGP', decimals: 2 },
+  ILS: { name: 'Shekel israélien', country: 'IL', symbol: '₪', decimals: 2 },
+  QAR: { name: 'Riyal qatari', country: 'QA', symbol: 'QAR', decimals: 2 },
   XAF: { name: 'Franc CFA (CEMAC)', country: 'CM', symbol: 'FCFA', decimals: 0 },
   XOF: { name: 'Franc CFA (UEMOA)', country: 'CI', symbol: 'FCFA', decimals: 0 },
   KES: { name: 'Shilling kényan (Kenya)', country: 'KE', symbol: 'KES', decimals: 0 },
@@ -165,7 +166,7 @@ function unwrapSaspayData(json) {
 
 function extractSaspayError(json, statusCode) {
   if (!json || typeof json !== 'object') {
-    return `Erreur API SasPay (HTTP ${statusCode})`;
+    return `Erreur lors du traitement du paiement (code ${statusCode})`;
   }
   if (json.error && typeof json.error === 'object' && json.error.message) {
     return json.error.message;
@@ -184,13 +185,13 @@ function extractSaspayError(json, statusCode) {
   if (topKey && Array.isArray(json[topKey])) {
     return `${topKey}: ${json[topKey].join(', ')}`;
   }
-  return `Erreur API SasPay (HTTP ${statusCode})`;
+  return `Erreur lors du traitement du paiement (code ${statusCode})`;
 }
 
 async function saspayRequest(endpointPath, { method = 'GET', body, idempotencyKey } = {}) {
   const { secretKey, baseUrl } = getSaspayConfig();
   if (!secretKey) {
-    const err = new Error('SASPAY_SECRET_KEY non configurée dans server/.env');
+    const err = new Error('Service de paiement temporairement indisponible.');
     err.statusCode = 500;
     throw err;
   }
@@ -513,22 +514,26 @@ async function creditOrderOnce(order, { paymentId = null, reference = null, rawP
         creditsToAdd,
         amountUSD,
         amountCDF,
-        'SasPay',
+        'Paiement en ligne',
         'Payé',
       ]
     );
 
     const payDedupeKey = `payment_ok_${String(updatedOrder.id || '').trim()}`;
+    const creditNotif = buildCreditAddedNotification();
     await client.query(
       `INSERT INTO user_notifications (id, user_id, target, category, category_label, badge_color, title, subject, content, is_error, dedupe_key)
-       VALUES ($1, $2, $2, 'payment', 'Paiement validé', 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300', $3, $4, $5, FALSE, $6)
+       VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, FALSE, $9)
        ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL AND dedupe_key <> '' DO NOTHING`,
       [
         `notif_pay_${String(updatedOrder.id || Date.now()).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 90)}`,
         dbUserId,
-        'Crédits ajoutés à ton compte',
-        `+${creditsToAdd} crédits disponibles (${updatedOrder.amount} ${updatedOrder.currency})`,
-        `Ton paiement SasPay (${updatedOrder.id}) a été confirmé. Nouveau solde : ${newBalance} crédits.`,
+        creditNotif.category,
+        creditNotif.categoryLabel,
+        creditNotif.badgeColor,
+        creditNotif.title,
+        creditNotif.subject,
+        creditNotif.content,
         payDedupeKey,
       ]
     );
@@ -843,7 +848,7 @@ function registerSaspayRoutes(app) {
       }
 
       if (!sessionData.checkout_url || !sessionData.id) {
-        throw new Error('Réponse SasPay invalide : checkout_url manquant.');
+        throw new Error('Impossible d\'initialiser la session de paiement.');
       }
 
       await query(
@@ -875,10 +880,10 @@ function registerSaspayRoutes(app) {
       });
     } catch (err) {
       const code = err.statusCode || 500;
-      console.error('❌ [SasPay Checkout Error]:', err.message);
+      console.error('❌ [Payment Checkout Error]:', err.message);
       return res.status(code).json({
         success: false,
-        error: err.message || 'Impossible d\'initialiser le paiement SasPay.',
+        error: 'Impossible d\'initialiser le paiement pour le moment. Réessaie.',
       });
     }
   });

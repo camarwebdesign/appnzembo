@@ -1,6 +1,8 @@
-// Nzembo PWA Service Worker (Network-First pour code applicatif & API)
-const CACHE_NAME = 'nzembo-cache-v6';
+// Nzembo PWA Service Worker (Network-First + écran hors ligne personnalisé Nzembo)
+const CACHE_NAME = 'nzembo-cache-v7';
 const STATIC_ASSETS = [
+  '/offline.html',
+  '/404.html',
   '/manifest.json',
   '/favicon.svg',
   '/icon-192.png',
@@ -26,12 +28,20 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
-  // Ne jamais intercepter les médias externes (Cloudflare R2, Range 206 audio/vidéo) ni les appels API
+  // Ne jamais intercepter les médias externes (Range 206 audio/vidéo) ni les appels API
   if (url.origin !== self.location.origin || url.pathname.startsWith('/api/') || url.pathname === '/env.local.js') {
     return;
   }
 
-  // Network-First pour HTML & scripts afin de ne jamais bloquer sur une version périmée
+  // Navigation hors ligne : afficher directement la page hors ligne Nzembo
+  if (event.request.mode === 'navigate') {
+    event.respondWith(
+      fetch(event.request).catch(() => caches.match('/offline.html'))
+    );
+    return;
+  }
+
+  // Network-First pour les assets statiques
   event.respondWith(
     fetch(event.request)
       .then((networkRes) => {
@@ -41,6 +51,6 @@ self.addEventListener('fetch', (event) => {
         }
         return networkRes;
       })
-      .catch(() => caches.match(event.request).then((cached) => cached || caches.match('/app')))
+      .catch(() => caches.match(event.request))
   );
 });
