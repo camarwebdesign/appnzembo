@@ -1,6 +1,7 @@
 // Nzembo PWA Service Worker (Network-First + écran hors ligne personnalisé Nzembo)
-const CACHE_NAME = 'nzembo-cache-v7';
+const CACHE_NAME = 'nzembo-cache-v8';
 const STATIC_ASSETS = [
+  '/no-zoom.js',
   '/offline.html',
   '/404.html',
   '/manifest.json',

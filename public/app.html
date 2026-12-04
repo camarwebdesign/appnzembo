@@ -69,7 +69,8 @@
     }
   </style>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <script src="/no-zoom.js"></script>
   <!-- NZEMBO_SEO_HEAD_START -->
   <title>Nzembo Studio IA — Créer une chanson, paroles &amp; musique par IA</title>
   <meta name="description" content="Studio musical et générateur de musique par intelligence artificielle Nzembo en français, lingala et langues internationales : crée une chanson personnalisée avec paroles, voix, instrumentaux, beats, remix et covers IA (Rumba congolaise, Afrobeat, Ndombolo, Amapiano, Afro Trap, Coupé-décalé, Makossa, Bikutsi, Zouk, Kizomba, Hip-Hop, Rap, Trap, Drill, R&amp;B, Pop, Gospel, Reggae, Jazz, Lo-fi).">
@@ -205,12 +206,29 @@
       --nz-accent-soft: rgba(245, 184, 61, 0.14);
     }
 
+    html, body {
+      touch-action: pan-x pan-y;
+      -ms-touch-action: pan-x pan-y;
+      -webkit-text-size-adjust: 100%;
+      text-size-adjust: 100%;
+      overscroll-behavior: none;
+    }
+
     body {
       font-family: 'Figtree', system-ui, sans-serif;
       background-color: var(--nz-bg);
       color: var(--nz-text);
       transition: background-color 0.2s ease, color 0.2s ease;
       -webkit-tap-highlight-color: transparent;
+    }
+
+    @media (pointer: coarse), (max-width: 768px) {
+      input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+      textarea,
+      select,
+      .app-input {
+        font-size: 16px !important;
+      }
     }
 
     /* Primary & Legacy Button Styling */
