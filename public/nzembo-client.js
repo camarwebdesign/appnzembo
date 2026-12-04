@@ -328,10 +328,16 @@
     '.aiff': 'audio/aiff', '.aif': 'audio/aiff', '.caf': 'audio/x-caf', '.mp4': 'audio/mp4'
   };
 
-  function resolveUploadMimeType(fileOrBlob, fileName = 'track.mp3') {
+  function resolveUploadMimeType(fileOrBlob, fileName = 'track.mp3', folder = 'audio') {
     const low = String(fileName || '').toLowerCase().trim();
+    const lowFolder = String(folder || 'audio').toLowerCase().trim();
     const rawType = (fileOrBlob && fileOrBlob.type) ? String(fileOrBlob.type).split(';')[0].trim().toLowerCase() : '';
-    if (low.endsWith('.mp4') && rawType.startsWith('video/')) return 'audio/mp4';
+    if (lowFolder === 'video' || lowFolder === 'videos') {
+      if (low.endsWith('.mp4') || rawType === 'video/mp4') return 'video/mp4';
+      if (rawType.startsWith('video/')) return rawType;
+      return 'video/mp4';
+    }
+    if (low.endsWith('.mp4') && rawType.startsWith('video/')) return 'video/mp4';
     if (rawType === 'image/png' || low.endsWith('.png')) return 'image/png';
     if (rawType === 'image/jpeg' || rawType === 'image/jpg' || low.endsWith('.jpg') || low.endsWith('.jpeg')) return 'image/jpeg';
     if (rawType === 'image/webp' || low.endsWith('.webp')) return 'image/webp';
@@ -443,44 +449,148 @@
     } catch (e) {}
   }
 
-  async function uploadMediaToSupabase(fileOrBlob, fileName = 'track.mp3', folder = 'audio') {
-    const sb = getSupabase();
-    if (!sb) return null;
-    try {
-      const safeName = (fileName || 'media').replace(/[^a-zA-Z0-9._-]/g, '_');
-      const uniquePath = `${folder}/${Date.now()}_${Math.random().toString(36).substring(2, 7)}_${safeName}`;
-      const contentType = resolveUploadMimeType(fileOrBlob, safeName);
-      const { error } = await sb.storage.from(STORAGE_BUCKET).upload(uniquePath, fileOrBlob, {
-        contentType: contentType,
-        upsert: true
+  function normalizeR2Category(folder = 'audio') {
+    const f = String(folder || 'audio').trim().toLowerCase();
+    if (f === 'video' || f === 'videos' || f === 'mp4') return 'video';
+    if (f === 'cover' || f === 'covers' || f === 'image' || f === 'images' || f === 'avatar' || f === 'avatars') return 'cover';
+    return 'audio';
+  }
+
+  function isCloudflareR2Url(url) {
+    const str = String(url || '').trim().toLowerCase();
+    if (!str || !/^https?:\/\//.test(str)) return false;
+    return str.includes('.r2.dev/') || str.includes('.r2.cloudflarestorage.com/');
+  }
+
+  async function blobToDataUrl(fileOrBlob, fallbackMime = 'application/octet-stream') {
+    if (typeof fileOrBlob === 'string' && fileOrBlob.startsWith('data:')) return fileOrBlob;
+    if (typeof FileReader !== 'undefined' && typeof Blob !== 'undefined' && fileOrBlob instanceof Blob) {
+      return await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Lecture fichier impossible'));
+        reader.readAsDataURL(fileOrBlob);
       });
-      if (error) return null;
-      const { data: urlData } = sb.storage.from(STORAGE_BUCKET).getPublicUrl(uniquePath);
-      return urlData ? urlData.publicUrl : null;
+    }
+    if (typeof Buffer !== 'undefined' && fileOrBlob && typeof fileOrBlob.arrayBuffer === 'function') {
+      const buf = Buffer.from(await fileOrBlob.arrayBuffer());
+      return `data:${fallbackMime};base64,${buf.toString('base64')}`;
+    }
+    return '';
+  }
+
+  // Envoi sécurisé des fichiers lourds (audios, vidéos, pochettes) vers Cloudflare R2 (URL présignée ou API serveur)
+  async function uploadMediaToR2(fileOrBlob, fileName = 'track.mp3', folder = 'audio', options = {}) {
+    if (!fileOrBlob) return null;
+    try {
+      const category = normalizeR2Category(folder);
+      const safeName = String(fileName || 'media').replace(/[^a-zA-Z0-9._-]/g, '_');
+      const contentType = resolveUploadMimeType(fileOrBlob, safeName, category);
+      const curUser = getCurrentUser();
+      const userId = String((options && options.userId) || (curUser && curUser.id) || 'anonymous').trim();
+      const trackId = String((options && options.trackId) || '').trim();
+      const apiBase = getBackendApiBase();
+
+      // 1. Upload direct par URL présignée sécurisée (évite la limite 4.5 Mo serverless et ne révèle aucune clé secrète)
+      try {
+        const presignRes = await fetch(`${apiBase}/api/storage/presign`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ category, userId, trackId, fileName: safeName, contentType })
+        });
+        const presignJson = await presignRes.json().catch(() => ({}));
+        if (presignRes.ok && presignJson && presignJson.uploadUrl && presignJson.publicUrl) {
+          const putRes = await fetch(presignJson.uploadUrl, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': presignJson.contentType || contentType,
+              'Cache-Control': presignJson.cacheControl || 'public, max-age=31536000, immutable'
+            },
+            body: fileOrBlob
+          });
+          if (putRes.ok) {
+            return presignJson.publicUrl;
+          }
+        }
+      } catch {}
+
+      // 2. Fallback via endpoint backend /api/storage/upload (zéro CORS navigateur)
+      const maxProxyBytes = 10 * 1024 * 1024;
+      if (!fileOrBlob.size || fileOrBlob.size <= maxProxyBytes) {
+        const dataUrl = await blobToDataUrl(fileOrBlob, contentType);
+        if (dataUrl) {
+          const upRes = await fetch(`${apiBase}/api/storage/upload`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              base64Data: dataUrl,
+              category,
+              userId,
+              trackId,
+              fileName: safeName,
+              contentType
+            })
+          });
+          const upJson = await upRes.json().catch(() => ({}));
+          if (upRes.ok && upJson && (upJson.url || upJson.publicUrl)) {
+            return upJson.url || upJson.publicUrl;
+          }
+        }
+      }
+      return null;
     } catch (err) {
       return null;
     }
   }
 
+  // Alias rétrocompatible (redirige tout appel historique vers Cloudflare R2, plus aucun upload Supabase Storage)
+  async function uploadMediaToSupabase(fileOrBlob, fileName = 'track.mp3', folder = 'audio', options = {}) {
+    return await uploadMediaToR2(fileOrBlob, fileName, folder, options);
+  }
+
   async function persistMediaLocally(remoteUrl, category = 'audio', fileId = '') {
     if (!remoteUrl) return remoteUrl;
-    if (remoteUrl.includes('supabase.co/storage') || remoteUrl.startsWith('/') || remoteUrl.includes('/media/')) {
+    if (isCloudflareR2Url(remoteUrl) || remoteUrl.includes('supabase.co/storage') || remoteUrl.startsWith('/') || remoteUrl.includes('/media/')) {
       return remoteUrl;
     }
+    const r2Cat = normalizeR2Category(category);
+    const curUser = getCurrentUser();
+    const userId = String((curUser && curUser.id) || 'anonymous').trim();
+    const ext = r2Cat === 'video' ? 'mp4' : (r2Cat === 'cover' ? 'jpg' : (/\.wav(\?|$)/i.test(remoteUrl) || /_wav$/i.test(String(fileId)) ? 'wav' : 'mp3'));
+    const trackId = String(fileId || ('nz_media_' + Date.now())).trim();
+    const fileName = `${trackId}.${ext}`;
+
+    // 1. Miroir côté serveur directement vers Cloudflare R2 (zéro CORS, support fichiers lourds audio/vidéo)
     try {
-      const sb = getSupabase();
-      if (sb) {
-        const timeoutMs = category === 'video' ? 35000 : 15000;
-        const resp = await fetch(remoteUrl, { signal: AbortSignal.timeout(timeoutMs) });
-        if (resp.ok) {
-          const blob = await resp.blob();
-          const ext = category === 'video' ? 'mp4' : (category === 'image' ? 'jpg' : 'mp3');
-          const fileName = `${fileId || ('nz_media_' + Date.now())}.${ext}`;
-          const uploadedUrl = await uploadMediaToSupabase(blob, fileName, category === 'video' ? 'videos' : (category === 'image' ? 'covers' : 'audio'));
-          if (uploadedUrl) return uploadedUrl;
-        }
+      const timeoutMs = r2Cat === 'video' ? 65000 : 40000;
+      const mirrorRes = await fetch(`${getBackendApiBase()}/api/storage/mirror`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourceUrl: remoteUrl,
+          category: r2Cat,
+          userId,
+          trackId,
+          fileName
+        }),
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      const mirrorJson = await mirrorRes.json().catch(() => ({}));
+      if (mirrorRes.ok && mirrorJson && (mirrorJson.url || mirrorJson.publicUrl)) {
+        return mirrorJson.url || mirrorJson.publicUrl;
       }
-    } catch (e) {}
+    } catch {}
+
+    // 2. Fallback navigateur -> upload Cloudflare R2 (URL présignée / API serveur)
+    try {
+      const timeoutMs = r2Cat === 'video' ? 40000 : 20000;
+      const resp = await fetch(remoteUrl, { signal: AbortSignal.timeout(timeoutMs) });
+      if (resp.ok) {
+        const blob = await resp.blob();
+        const uploadedUrl = await uploadMediaToR2(blob, fileName, r2Cat, { userId, trackId });
+        if (uploadedUrl) return uploadedUrl;
+      }
+    } catch {}
     return remoteUrl;
   }
 
@@ -682,11 +792,66 @@
     return '';
   }
 
+  function sanitizeMediaUrlForDb(rawUrl, { allowSvgDataUri = false } = {}) {
+    const val = String(rawUrl || '').trim();
+    if (!val) return '';
+    if (/^blob:/i.test(val)) return '';
+    if (/^data:/i.test(val)) {
+      if (allowSvgDataUri && /^data:image\/svg\+xml/i.test(val)) return val;
+      return '';
+    }
+    return val;
+  }
+
+  async function getSupabaseAuthHeaders(extraHeaders = {}) {
+    const headers = { 'Content-Type': 'application/json', ...extraHeaders };
+    const sb = getSupabase();
+    if (sb && sb.auth && typeof sb.auth.getSession === 'function') {
+      try {
+        const { data: sess } = await sb.auth.getSession();
+        if (sess && sess.session && sess.session.access_token) {
+          headers['Authorization'] = `Bearer ${sess.session.access_token}`;
+        }
+      } catch {}
+    }
+    return headers;
+  }
+
+  async function deleteR2MediaUrls(urls = []) {
+    const cleanUrls = (Array.isArray(urls) ? urls : [urls])
+      .filter(u => typeof u === 'string' && /^https?:\/\//i.test(u.trim()))
+      .map(u => u.trim());
+    if (cleanUrls.length === 0) return { success: true, deletedKeys: [] };
+    try {
+      const curUser = getCurrentUser();
+      const headers = await getSupabaseAuthHeaders();
+      const res = await fetch(`${getBackendApiBase()}/api/storage/delete`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          userId: (curUser && curUser.id) || '',
+          urls: cleanUrls
+        })
+      });
+      return await res.json().catch(() => ({ success: false }));
+    } catch {
+      return { success: false };
+    }
+  }
+
   async function syncSongToNeon(creation) {
     try {
       if (!creation) return;
       const u = getCurrentUser();
       const uid = String((u && u.id) || creation.userId || creation.user_id || '').trim();
+      const statusLower = String(creation.status || (creation.isProcessing ? 'processing' : 'completed')).toLowerCase();
+      if (statusLower === 'failed' || statusLower === 'echoue') return;
+      const cleanCover = sanitizeMediaUrlForDb(creation.coverUrl || creation.albumCover, { allowSvgDataUri: true });
+      const cleanMeta = (creation.metadata && typeof creation.metadata === 'object') ? { ...creation.metadata } : {};
+      if (cleanMeta.customCoverUrl) {
+        cleanMeta.customCoverUrl = sanitizeMediaUrlForDb(cleanMeta.customCoverUrl);
+        if (!cleanMeta.customCoverUrl) cleanMeta.isCustomUploadedCover = false;
+      }
       await fetch(`${getBackendApiBase()}/api/songs`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -699,19 +864,22 @@
           recipient: creation.recipient,
           lyrics: creation.lyrics,
           prompt: creation.prompt,
-          audioUrl: creation.audioUrl,
-          audioUrl2: creation.audioUrl2,
-          videoUrl: creation.videoUrl,
-          vocalUrl: creation.vocalUrl,
-          instrumentalUrl: creation.instrumentalUrl,
-          coverUrl: creation.coverUrl || creation.albumCover,
-          albumCover: creation.albumCover || creation.coverUrl,
+          audioUrl: sanitizeMediaUrlForDb(creation.audioUrl),
+          audioUrl2: sanitizeMediaUrlForDb(creation.audioUrl2),
+          videoUrl: sanitizeMediaUrlForDb(creation.videoUrl),
+          vocalUrl: sanitizeMediaUrlForDb(creation.vocalUrl),
+          instrumentalUrl: sanitizeMediaUrlForDb(creation.instrumentalUrl),
+          coverUrl: cleanCover,
+          albumCover: cleanCover,
           taskId: creation.taskId,
           audioId: creation.audioId,
           audioId2: creation.audioId2,
           toolCategory: creation.toolCategory || 'generation',
           status: creation.status || (creation.isProcessing ? 'processing' : 'completed'),
-          metadata: creation.metadata || {}
+          metadata: {
+            ...cleanMeta,
+            ...(creation.duration && Number(creation.duration) > 0 ? { duration: Number(creation.duration) } : {})
+          }
         })
       }).catch(() => {});
     } catch {}
@@ -721,15 +889,52 @@
     if (!creation) return null;
     const sb = getSupabase();
     const resolvedUid = await resolveActiveUserId(creation.userId || creation.user_id || '', sb);
-    const enrichedCreation = resolvedUid ? { ...creation, userId: resolvedUid } : creation;
-    syncSongToNeon(enrichedCreation);
-    if (!sb) return enrichedCreation;
-
     const creationId = String(creation.id || creation.taskId || ('nz_' + Date.now()));
     const isProcessing = (creation.isProcessing !== undefined)
       ? Boolean(creation.isProcessing)
       : (creation.status === 'IN_PROGRESS' || creation.status === 'en_cours' || creation.status === 'PENDING');
     const statusVal = creation.status ? creation.status : (isProcessing ? 'en_cours' : 'termine');
+    const statusLower = String(statusVal).toLowerCase();
+
+    // Ne jamais enregistrer en base une création dont l'upload ou le traitement a échoué
+    if (statusLower === 'echoue' || statusLower === 'failed') {
+      await deleteCreation(creationId, [], { taskId: creation.taskId }).catch(() => {});
+      return null;
+    }
+
+    const cleanAudio = sanitizeMediaUrlForDb(creation.audioUrl) || null;
+    const cleanAudio2 = sanitizeMediaUrlForDb(creation.audioUrl2) || null;
+    const cleanVideo = sanitizeMediaUrlForDb(creation.videoUrl) || null;
+    const cleanVocal = sanitizeMediaUrlForDb(creation.vocalUrl) || null;
+    const cleanInstrumental = sanitizeMediaUrlForDb(creation.instrumentalUrl) || null;
+    const cleanCover = sanitizeMediaUrlForDb(creation.coverUrl || creation.albumCover, { allowSvgDataUri: true }) || null;
+    const cleanAlbumCover = sanitizeMediaUrlForDb(creation.albumCover || creation.coverUrl, { allowSvgDataUri: true }) || null;
+    const toolCat = String(creation.toolCategory || 'generation').toLowerCase();
+
+    if ((statusLower === 'termine' || statusLower === 'completed') && toolCat === 'cover_art' && !/^https?:\/\//i.test(cleanCover || '')) {
+      return null;
+    }
+
+    const cleanMeta = (creation.metadata && typeof creation.metadata === 'object') ? { ...creation.metadata } : {};
+    if (cleanMeta.customCoverUrl) {
+      cleanMeta.customCoverUrl = sanitizeMediaUrlForDb(cleanMeta.customCoverUrl);
+      if (!cleanMeta.customCoverUrl) cleanMeta.isCustomUploadedCover = false;
+    }
+
+    const enrichedCreation = {
+      ...creation,
+      ...(resolvedUid ? { userId: resolvedUid } : {}),
+      audioUrl: cleanAudio || '',
+      audioUrl2: cleanAudio2 || '',
+      videoUrl: cleanVideo || '',
+      vocalUrl: cleanVocal || '',
+      instrumentalUrl: cleanInstrumental || '',
+      coverUrl: cleanCover || '',
+      albumCover: cleanAlbumCover || '',
+      metadata: cleanMeta
+    };
+    syncSongToNeon(enrichedCreation);
+    if (!sb) return enrichedCreation;
 
     const payload = {
       id: creationId,
@@ -745,19 +950,20 @@
       occasion: creation.occasion || null,
       lyrics: creation.lyrics || null,
       prompt: creation.prompt || null,
-      audio_url: creation.audioUrl || null,
-      audio_url_2: creation.audioUrl2 || null,
-      video_url: creation.videoUrl || null,
-      vocal_url: creation.vocalUrl || null,
-      instrumental_url: creation.instrumentalUrl || null,
-      cover_url: creation.coverUrl || creation.albumCover || null,
-      album_cover: creation.albumCover || creation.coverUrl || null,
+      audio_url: cleanAudio,
+      audio_url_2: cleanAudio2,
+      video_url: cleanVideo,
+      vocal_url: cleanVocal,
+      instrumental_url: cleanInstrumental,
+      cover_url: cleanCover,
+      album_cover: cleanAlbumCover,
       visualizer_style: creation.visualizerStyle || null,
       visualizer_style_label: creation.visualizerStyleLabel || null,
       status: statusVal,
       is_processing: isProcessing,
       metadata: {
-        ...(creation.metadata && typeof creation.metadata === 'object' ? creation.metadata : {}),
+        ...cleanMeta,
+        ...(creation.duration && Number(creation.duration) > 0 ? { duration: Number(creation.duration) } : {}),
         ...(creation.sourceTaskId ? { sourceTaskId: creation.sourceTaskId } : {}),
         ...(creation.sourceAudioId ? { sourceAudioId: creation.sourceAudioId } : {}),
         ...(creation.isPublic ? { isPublic: true } : {})
@@ -774,32 +980,61 @@
 
   async function updateCreation(creationId, updates) {
     if (!creationId || !updates) return null;
+    const statusLower = String(updates.status || '').toLowerCase();
+    if (statusLower === 'echoue' || statusLower === 'failed') {
+      await deleteCreation(creationId, [], { taskId: updates.taskId }).catch(() => {});
+      return null;
+    }
+
     const sb = getSupabase();
     const resolvedUid = await resolveActiveUserId(updates.userId || '', sb);
-    syncSongToNeon({ id: creationId, taskId: updates.taskId || creationId, userId: resolvedUid, ...updates });
+
+    const sanitizedUpdates = { ...updates };
+    if (sanitizedUpdates.audioUrl !== undefined) sanitizedUpdates.audioUrl = sanitizeMediaUrlForDb(sanitizedUpdates.audioUrl);
+    if (sanitizedUpdates.audioUrl2 !== undefined) sanitizedUpdates.audioUrl2 = sanitizeMediaUrlForDb(sanitizedUpdates.audioUrl2);
+    if (sanitizedUpdates.videoUrl !== undefined) sanitizedUpdates.videoUrl = sanitizeMediaUrlForDb(sanitizedUpdates.videoUrl);
+    if (sanitizedUpdates.vocalUrl !== undefined) sanitizedUpdates.vocalUrl = sanitizeMediaUrlForDb(sanitizedUpdates.vocalUrl);
+    if (sanitizedUpdates.instrumentalUrl !== undefined) sanitizedUpdates.instrumentalUrl = sanitizeMediaUrlForDb(sanitizedUpdates.instrumentalUrl);
+    if (sanitizedUpdates.coverUrl !== undefined) sanitizedUpdates.coverUrl = sanitizeMediaUrlForDb(sanitizedUpdates.coverUrl, { allowSvgDataUri: true });
+    if (sanitizedUpdates.albumCover !== undefined) sanitizedUpdates.albumCover = sanitizeMediaUrlForDb(sanitizedUpdates.albumCover, { allowSvgDataUri: true });
+
+    syncSongToNeon({ id: creationId, taskId: sanitizedUpdates.taskId || creationId, userId: resolvedUid, ...sanitizedUpdates });
     if (!sb) return null;
 
     const mapped = {};
     if (resolvedUid && resolvedUid.includes('-')) mapped.user_id = resolvedUid;
-    if (updates.status !== undefined) mapped.status = updates.status;
-    if (updates.isProcessing !== undefined) mapped.is_processing = Boolean(updates.isProcessing);
-    if (updates.audioUrl !== undefined) mapped.audio_url = updates.audioUrl;
-    if (updates.audioUrl2 !== undefined) mapped.audio_url_2 = updates.audioUrl2;
-    if (updates.videoUrl !== undefined) mapped.video_url = updates.videoUrl;
-    if (updates.vocalUrl !== undefined) mapped.vocal_url = updates.vocalUrl;
-    if (updates.instrumentalUrl !== undefined) mapped.instrumental_url = updates.instrumentalUrl;
-    if (updates.coverUrl !== undefined) { mapped.cover_url = updates.coverUrl; mapped.album_cover = updates.coverUrl; }
-    if (updates.albumCover !== undefined) { mapped.album_cover = updates.albumCover; mapped.cover_url = updates.albumCover; }
-    if (updates.lyrics !== undefined) mapped.lyrics = updates.lyrics;
-    if (updates.title !== undefined) mapped.title = updates.title;
-    if (updates.artist !== undefined) mapped.artist = updates.artist;
-    if (updates.style !== undefined) mapped.style = updates.style;
-    if (updates.audioId !== undefined) mapped.audio_id = updates.audioId;
-    if (updates.audioId2 !== undefined) mapped.audio_id_2 = updates.audioId2;
-    if (updates.taskId !== undefined) mapped.task_id = updates.taskId;
-    if (updates.visualizerStyle !== undefined) mapped.visualizer_style = updates.visualizerStyle;
-    if (updates.visualizerStyleLabel !== undefined) mapped.visualizer_style_label = updates.visualizerStyleLabel;
-    if (updates.metadata !== undefined) mapped.metadata = updates.metadata;
+    if (sanitizedUpdates.status !== undefined) mapped.status = sanitizedUpdates.status;
+    if (sanitizedUpdates.isProcessing !== undefined) mapped.is_processing = Boolean(sanitizedUpdates.isProcessing);
+    if (sanitizedUpdates.audioUrl !== undefined && sanitizedUpdates.audioUrl !== '') mapped.audio_url = sanitizedUpdates.audioUrl;
+    if (sanitizedUpdates.audioUrl2 !== undefined) mapped.audio_url_2 = sanitizedUpdates.audioUrl2 || null;
+    if (sanitizedUpdates.videoUrl !== undefined && sanitizedUpdates.videoUrl !== '') mapped.video_url = sanitizedUpdates.videoUrl;
+    if (sanitizedUpdates.vocalUrl !== undefined && sanitizedUpdates.vocalUrl !== '') mapped.vocal_url = sanitizedUpdates.vocalUrl;
+    if (sanitizedUpdates.instrumentalUrl !== undefined && sanitizedUpdates.instrumentalUrl !== '') mapped.instrumental_url = sanitizedUpdates.instrumentalUrl;
+    if (sanitizedUpdates.coverUrl !== undefined && sanitizedUpdates.coverUrl !== '') { mapped.cover_url = sanitizedUpdates.coverUrl; mapped.album_cover = sanitizedUpdates.coverUrl; }
+    if (sanitizedUpdates.albumCover !== undefined && sanitizedUpdates.albumCover !== '') { mapped.album_cover = sanitizedUpdates.albumCover; mapped.cover_url = sanitizedUpdates.albumCover; }
+    if (sanitizedUpdates.lyrics !== undefined) mapped.lyrics = sanitizedUpdates.lyrics;
+    if (sanitizedUpdates.title !== undefined) mapped.title = sanitizedUpdates.title;
+    if (sanitizedUpdates.artist !== undefined) mapped.artist = sanitizedUpdates.artist;
+    if (sanitizedUpdates.style !== undefined) mapped.style = sanitizedUpdates.style;
+    if (sanitizedUpdates.audioId !== undefined) mapped.audio_id = sanitizedUpdates.audioId;
+    if (sanitizedUpdates.audioId2 !== undefined) mapped.audio_id_2 = sanitizedUpdates.audioId2;
+    if (sanitizedUpdates.taskId !== undefined) mapped.task_id = sanitizedUpdates.taskId;
+    if (sanitizedUpdates.visualizerStyle !== undefined) mapped.visualizer_style = sanitizedUpdates.visualizerStyle;
+    if (sanitizedUpdates.visualizerStyleLabel !== undefined) mapped.visualizer_style_label = sanitizedUpdates.visualizerStyleLabel;
+    if (sanitizedUpdates.metadata !== undefined) {
+      mapped.metadata = {
+        ...(sanitizedUpdates.metadata && typeof sanitizedUpdates.metadata === 'object' ? sanitizedUpdates.metadata : {}),
+        ...(sanitizedUpdates.duration && Number(sanitizedUpdates.duration) > 0 ? { duration: Number(sanitizedUpdates.duration) } : {})
+      };
+    } else if (sanitizedUpdates.duration && Number(sanitizedUpdates.duration) > 0) {
+      try {
+        const { data: existingRow } = await sb.from('creations').select('metadata').or(`id.eq.${creationId},task_id.eq.${creationId}`).maybeSingle();
+        mapped.metadata = {
+          ...(existingRow && existingRow.metadata && typeof existingRow.metadata === 'object' ? existingRow.metadata : {}),
+          duration: Number(sanitizedUpdates.duration)
+        };
+      } catch {}
+    }
 
     try {
       const { data } = await sb.from('creations').update(mapped).or(`id.eq.${creationId},task_id.eq.${creationId}`).select();
@@ -953,18 +1188,76 @@
     }
   }
 
-  async function deleteCreation(creationId) {
+  async function deleteCreation(creationId, extraMediaUrls = [], options = {}) {
     if (!creationId) return false;
-    try {
-      await fetch(`${getBackendApiBase()}/api/songs/${encodeURIComponent(creationId)}`, { method: 'DELETE' }).catch(() => {});
-    } catch {}
     const sb = getSupabase();
-    if (!sb) return true;
+    const curUser = getCurrentUser();
+    const uid = await resolveActiveUserId((curUser && curUser.id) || '', sb);
+
+    // Rassembler tous les identifiants liés (id, taskId, relatedIds) et toutes les URLs médias pour purger Supabase, Neon et Cloudflare R2
+    const relatedIdSet = new Set([String(creationId).trim()]);
+    if (options && options.taskId) relatedIdSet.add(String(options.taskId).trim());
+    if (options && Array.isArray(options.relatedIds)) {
+      options.relatedIds.forEach(x => { if (x && String(x).trim()) relatedIdSet.add(String(x).trim()); });
+    }
+
+    const mediaUrls = Array.isArray(extraMediaUrls)
+      ? extraMediaUrls.filter(u => typeof u === 'string' && u.trim()).map(u => u.trim())
+      : [];
     try {
-      const { error } = await sb.from('creations').delete().or(`id.eq.${creationId},task_id.eq.${creationId}`);
-      return !error;
+      const localList = (typeof window !== 'undefined' && Array.isArray(window.userSongs)) ? window.userSongs : [];
+      const match = localList.find(s => s && (String(s.id) === String(creationId) || String(s.taskId) === String(creationId)));
+      if (match) {
+        if (match.id) relatedIdSet.add(String(match.id).trim());
+        if (match.taskId) relatedIdSet.add(String(match.taskId).trim());
+        for (const u of [match.audioUrl, match.audioUrl2, match.videoUrl, match.vocalUrl, match.instrumentalUrl, match.albumCover, match.coverUrl, match.cover, match.metadata && match.metadata.customCoverUrl]) {
+          if (typeof u === 'string' && u.trim() && !mediaUrls.includes(u.trim())) mediaUrls.push(u.trim());
+        }
+      }
+      const commList = (typeof window !== 'undefined' && Array.isArray(window.communitySongs)) ? window.communitySongs : [];
+      const expMatch = commList.find(c => c && (String(c.originalSongId) === String(creationId) || String(c.id) === String(creationId)));
+      if (expMatch) {
+        if (expMatch.id) relatedIdSet.add(String(expMatch.id).trim());
+        if (expMatch.originalSongId) relatedIdSet.add(String(expMatch.originalSongId).trim());
+        for (const u of [expMatch.audioUrl, expMatch.videoUrl, expMatch.albumCover, expMatch.cover]) {
+          if (typeof u === 'string' && u.trim() && !mediaUrls.includes(u.trim())) mediaUrls.push(u.trim());
+        }
+      }
+    } catch {}
+
+    const allIds = Array.from(relatedIdSet).filter(Boolean);
+    const authHeaders = await getSupabaseAuthHeaders();
+
+    // 1. Purger côté serveur : Cloudflare R2 (audio, vidéo, pochette) + Neon (songs & explorer_posts) + Supabase creations
+    let backendResJson = null;
+    try {
+      const resp = await fetch(`${getBackendApiBase()}/api/songs/${encodeURIComponent(creationId)}`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({
+          userId: uid,
+          taskId: (options && options.taskId) || '',
+          relatedIds: allIds,
+          mediaUrls
+        })
+      });
+      backendResJson = await resp.json().catch(() => null);
+    } catch {}
+
+    // 2. Garantir la suppression définitive côté Supabase (par id ET par task_id pour éviter toute réapparition après rechargement)
+    if (!sb) return Boolean(!backendResJson || backendResJson.success !== false);
+    try {
+      let q1 = sb.from('creations').delete().in('id', allIds);
+      if (uid && /^[0-9a-f-]{36}$/i.test(uid)) q1 = q1.eq('user_id', uid);
+      const { error: err1 } = await q1;
+
+      let q2 = sb.from('creations').delete().in('task_id', allIds);
+      if (uid && /^[0-9a-f-]{36}$/i.test(uid)) q2 = q2.eq('user_id', uid);
+      const { error: err2 } = await q2;
+
+      return !err1 && !err2;
     } catch (e) {
-      return false;
+      return Boolean(backendResJson && backendResJson.success);
     }
   }
 
@@ -1226,6 +1519,9 @@
     getUserCreations: getUserCreations,
     getUserSongs: getUserCreations,
     deleteCreation: deleteCreation,
+    uploadMediaToR2: uploadMediaToR2,
+    deleteR2MediaUrls: deleteR2MediaUrls,
+    persistMediaToR2: persistMediaLocally,
     uploadMediaToSupabase: uploadMediaToSupabase,
 
     // ================= EXPLORER PUBLIC & PARTAGÉ =================
@@ -1325,13 +1621,58 @@
       return json;
     },
 
-    deleteExplorerPost: async function(postId) {
-      if (!postId) return null;
+    deleteExplorerPost: async function(postId, originalSongId = '') {
+      if (!postId && !originalSongId) return { success: false, error: 'Identifiant requis.' };
+      const targetId = String(postId || originalSongId).trim();
+      const origId = String(originalSongId || '').trim();
       try {
-        const res = await fetch(`${getBackendApiBase()}/api/explorer/${encodeURIComponent(postId)}`, { method: 'DELETE' });
-        return await res.json().catch(() => ({}));
-      } catch {
-        return null;
+        const headers = await getSupabaseAuthHeaders();
+        const qs = origId ? `?originalSongId=${encodeURIComponent(origId)}` : '';
+        const res = await fetch(`${getBackendApiBase()}/api/explorer/${encodeURIComponent(targetId)}${qs}`, {
+          method: 'DELETE',
+          headers,
+          body: JSON.stringify({ originalSongId: origId })
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok || json.success === false) {
+          return {
+            success: false,
+            status: res.status,
+            error: json.error || 'Seul le propriétaire peut retirer cette chanson d\'Explorer.'
+          };
+        }
+
+        // Mettre aussi à jour Supabase creations.metadata.isPublic = false (uniquement pour le propriétaire, sans supprimer la création)
+        try {
+          const sb = getSupabase();
+          const curUser = getCurrentUser();
+          const uid = await resolveActiveUserId((curUser && curUser.id) || '', sb);
+          const candidateIds = Array.from(new Set([origId, targetId].filter(x => x && !x.startsWith('exp_') && !x.startsWith('comm_'))));
+          if (sb && uid && candidateIds.length > 0) {
+            let sel = sb.from('creations').select('id,user_id,metadata').in('id', candidateIds);
+            if (/^[0-9a-f-]{36}$/i.test(uid)) sel = sel.eq('user_id', uid);
+            const { data: rowsById } = await sel;
+            let rows = Array.isArray(rowsById) ? rowsById : [];
+            if (rows.length === 0) {
+              let selTask = sb.from('creations').select('id,user_id,metadata').in('task_id', candidateIds);
+              if (/^[0-9a-f-]{36}$/i.test(uid)) selTask = selTask.eq('user_id', uid);
+              const { data: rowsByTask } = await selTask;
+              rows = Array.isArray(rowsByTask) ? rowsByTask : [];
+            }
+            for (const row of rows) {
+              if (row.user_id && String(row.user_id) !== String(uid)) continue;
+              const curMeta = (row.metadata && typeof row.metadata === 'object') ? { ...row.metadata } : {};
+              curMeta.isPublic = false;
+              curMeta.publishedToExplorer = false;
+              delete curMeta.explorerPostId;
+              await sb.from('creations').update({ metadata: curMeta }).eq('id', row.id).eq('user_id', uid);
+            }
+          }
+        } catch {}
+
+        return { success: true, ...json };
+      } catch (err) {
+        return { success: false, error: err.message || 'Impossible de retirer cette chanson d\'Explorer.' };
       }
     },
 
@@ -1927,17 +2268,54 @@
     fetchNotifications: async function(userId = '') {
       try {
         const u = userId || (getCurrentUser() && getCurrentUser().id) || '';
-        const res = await fetch(`${getBackendApiBase()}/api/notifications?userId=${encodeURIComponent(u)}`);
+        const headers = await getSupabaseAuthHeaders();
+        const res = await fetch(`${getBackendApiBase()}/api/notifications?userId=${encodeURIComponent(u)}`, { headers });
         const json = await res.json().catch(() => ({}));
         if (res.ok && json.success && Array.isArray(json.notifications)) {
           const userSafeList = json.notifications.filter(n => n && !n.is_error && String(n.category || '').toLowerCase() !== 'error');
           if (typeof window !== 'undefined' && window.NzemboStore && typeof window.NzemboStore.mergeRemoteNotifications === 'function') {
-            window.NzemboStore.mergeRemoteNotifications(userSafeList);
+            window.NzemboStore.mergeRemoteNotifications(userSafeList, { authoritative: true });
           }
           return userSafeList;
         }
       } catch {}
       return [];
+    },
+
+    deleteNotification: async function(notificationId, dedupeKey = '') {
+      try {
+        const u = getCurrentUser();
+        const uid = (u && u.id) || '';
+        const headers = await getSupabaseAuthHeaders();
+        const qs = new URLSearchParams();
+        if (uid) qs.set('userId', uid);
+        if (dedupeKey) qs.set('dedupeKey', dedupeKey);
+        const res = await fetch(`${getBackendApiBase()}/api/notifications/${encodeURIComponent(String(notificationId || ''))}?${qs.toString()}`, {
+          method: 'DELETE',
+          headers,
+          body: JSON.stringify({ userId: uid, dedupeKey })
+        });
+        return await res.json().catch(() => ({ success: res.ok }));
+      } catch {
+        return { success: false };
+      }
+    },
+
+    clearAllNotifications: async function(userId = '') {
+      try {
+        const u = getCurrentUser();
+        const uid = userId || (u && u.id) || '';
+        if (!uid) return { success: false };
+        const headers = await getSupabaseAuthHeaders();
+        const res = await fetch(`${getBackendApiBase()}/api/notifications?userId=${encodeURIComponent(uid)}`, {
+          method: 'DELETE',
+          headers,
+          body: JSON.stringify({ userId: uid })
+        });
+        return await res.json().catch(() => ({ success: res.ok }));
+      } catch {
+        return { success: false };
+      }
     },
 
     reportAdminIncident: async function({ title = 'Incident technique', message = '', source = 'app.nzembo.net', severity = 'error', details = {}, pageUrl = '' } = {}) {
@@ -1960,26 +2338,32 @@
       } catch {}
     },
 
-    pushNotification: async function({ title, subject = '', content, category = 'info', categoryLabel = 'Notification', isError = false }) {
+    pushNotification: async function({ title, subject = '', content, category = 'info', categoryLabel = 'Notification', badgeColor = '', dedupeKey = '', isError = false }) {
       try {
         const u = getCurrentUser();
         if (Boolean(isError) || String(category || '').toLowerCase() === 'error') {
           return this.reportAdminIncident({ title: title || 'Incident applicatif', message: content || title, source: subject || 'app-client' });
         }
-        await fetch(`${getBackendApiBase()}/api/notifications`, {
+        const headers = await getSupabaseAuthHeaders();
+        const res = await fetch(`${getBackendApiBase()}/api/notifications`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({
             userId: u ? u.id : 'guest',
             category,
             categoryLabel,
+            badgeColor,
+            dedupeKey: String(dedupeKey || '').trim(),
             title,
             subject,
             content,
             isError: false
           })
-        }).catch(() => {});
-      } catch {}
+        });
+        return await res.json().catch(() => null);
+      } catch {
+        return null;
+      }
     },
 
     // ================= MOTEUR AUDIO IA MULTI-OUTILS =================
@@ -2230,6 +2614,7 @@
               audioUrl2: null,
               title: track1.title,
               lyrics: track1.prompt,
+              duration: Number(track1.duration) > 0 ? Number(track1.duration) : undefined,
               audioId: track1.id,
               audioId2: null
             };
@@ -2257,7 +2642,7 @@
           }
 
           if (status === 'GENERATE_AUDIO_FAILED' || status === 'CREATE_TASK_FAILED' || status === 'FAILED' || status === 'ERROR') {
-            await updateCreation(taskId, { status: 'echoue', isProcessing: false }).catch(() => {});
+            await deleteCreation(taskId).catch(() => {});
             // Rembourser le crédit si déduit pour cette tâche échouée
             if (_taskDeductions[taskId]) {
               const refund = _taskDeductions[taskId];
@@ -2610,7 +2995,7 @@
           if (['GENERATE_MP4_FAILED', 'CREATE_TASK_FAILED', 'CALLBACK_EXCEPTION', 'FAILED'].includes(flag) || taskData.errorCode) {
             const result = { completed: false, failed: true, status: 'FAILED', message: sanitizeApiErrorMessage(taskData.errorMessage, 'La création de la vidéo MP4 a échoué.') };
             cache[taskId] = { done: result };
-            updateCreation(taskId, { status: 'echoue', isProcessing: false }).catch(() => {});
+            deleteCreation(taskId).catch(() => {});
             return result;
           }
           return { completed: false, status: flag || 'PENDING' };
@@ -2730,10 +3115,10 @@
 
         const isBrowserHttp = (typeof window !== 'undefined' && window.location && /^https?:$/i.test(window.location.protocol));
 
-        // A. Stockage Nzembo Bucket
+        // A. Stockage Cloudflare R2 (audios/{user_id}/...)
         try {
-          const sbUrl = await uploadMediaToSupabase(uploadBlob, candidateName, 'audio');
-          if (sbUrl && /^https?:\/\//i.test(sbUrl)) return sbUrl;
+          const r2Url = await uploadMediaToR2(uploadBlob, candidateName, 'audio');
+          if (r2Url && /^https?:\/\//i.test(r2Url)) return r2Url;
         } catch {}
 
         // C. Proxy Backend Same-Origin Base64 (zéro CORS en production HTTPS)
@@ -2849,12 +3234,17 @@
           } catch {}
         }
         const safeFileName = `avatar_${userId || 'user'}_${Date.now()}.jpg`;
-        const uploadedUrl = await uploadMediaToSupabase(uploadCandidate, safeFileName, 'avatars').catch(() => null);
-        if (uploadedUrl && /^https?:\/\//i.test(uploadedUrl)) finalAvatarUrl = uploadedUrl;
-        else if (dataUrlFallback) finalAvatarUrl = dataUrlFallback;
+        const uploadedUrl = await uploadMediaToR2(uploadCandidate, safeFileName, 'covers').catch(() => null);
+        if (uploadedUrl && /^https?:\/\//i.test(uploadedUrl)) {
+          finalAvatarUrl = uploadedUrl;
+        } else {
+          throw new Error("Échec du téléversement de la photo de profil. Aucune donnée n'a été enregistrée.");
+        }
       }
 
-      if (!finalAvatarUrl) throw new Error('Impossible de charger cette image de profil.');
+      if (!finalAvatarUrl || !/^https?:\/\//i.test(finalAvatarUrl)) {
+        throw new Error("Échec du téléversement de la photo de profil. Réessaie.");
+      }
       saveLocalAvatarForUser(userId, finalAvatarUrl);
       setCurrentUser({ ...current, avatar_url: finalAvatarUrl });
       const sb = getSupabase();
@@ -2905,49 +3295,57 @@
 
     createVoicePersonaPipeline: async function({ fileOrBlob, fileName = 'voix_sample.mp3', voiceName = 'Ma Voix', onProgress = () => {} }) {
       onProgress({ step: 'upload', message: "Téléversement de l'enregistrement vocal...", pct: 20 });
-      const publicUrl = await this.uploadLocalAudioFile(fileOrBlob, fileName);
+      const publicUrl = await this.uploadLocalAudioFile(fileOrBlob, fileName, { requireRemoteUrl: true });
       if (!publicUrl || !/^https?:\/\//i.test(publicUrl)) throw new Error("Impossible d'envoyer le fichier audio pour le moment.");
 
-      onProgress({ step: 'validate', message: "Analyse acoustique et validation vocale...", pct: 40 });
-      const valData = await this.validateVoiceSample({ voiceUrl: publicUrl, vocalStartS: 0, vocalEndS: 15, language: 'fr' });
-      const valTaskId = valData.taskId;
+      try {
+        onProgress({ step: 'validate', message: "Analyse acoustique et validation vocale...", pct: 40 });
+        const valData = await this.validateVoiceSample({ voiceUrl: publicUrl, vocalStartS: 0, vocalEndS: 15, language: 'fr' });
+        const valTaskId = valData.taskId;
 
-      for (let i = 0; i < 15; i++) {
-        await new Promise(r => setTimeout(r, 2000));
-        const rec = await this.getVoiceRecordInfo(valTaskId);
-        if (rec) {
-          const st = String(rec.status || '').toLowerCase();
-          if (rec.voiceId) {
-            onProgress({ step: 'ready', message: "Empreinte vocale prête !", pct: 100 });
-            return { success: true, voiceId: rec.voiceId, voiceUrl: publicUrl };
-          }
-          if (st.includes('fail') || (rec.errorCode && rec.errorCode >= 400)) {
-            throw new Error(sanitizeApiErrorMessage(rec.errorMessage, "La vérification vocale a échoué."));
-          }
-          if (st.includes('success') || rec.validateInfo || st === 'processing_validate_success') break;
-        }
-      }
-
-      onProgress({ step: 'generate', message: "Création de ton profil vocal...", pct: 70 });
-      const genData = await this.createCustomVoice({ taskId: valTaskId, verifyUrl: publicUrl, voiceName });
-      const genTaskId = (genData && genData.taskId) || valTaskId;
-
-      onProgress({ step: 'finalize', message: "Finalisation et enregistrement du profil vocal...", pct: 90 });
-      for (let j = 0; j < 20; j++) {
-        await new Promise(r => setTimeout(r, 2500));
-        const rec2 = await this.getVoiceRecordInfo(genTaskId);
-        if (rec2) {
-          if (rec2.voiceId) {
-            onProgress({ step: 'ready', message: "Empreinte vocale validée avec succès !", pct: 100 });
-            return { success: true, voiceId: rec2.voiceId, voiceUrl: publicUrl };
-          }
-          const st2 = String(rec2.status || '').toLowerCase();
-          if (st2.includes('fail') || (rec2.errorCode && rec2.errorCode >= 400)) {
-            throw new Error(sanitizeApiErrorMessage(rec2.errorMessage, "Échec lors de la création de la voix."));
+        for (let i = 0; i < 15; i++) {
+          await new Promise(r => setTimeout(r, 2000));
+          const rec = await this.getVoiceRecordInfo(valTaskId);
+          if (rec) {
+            const st = String(rec.status || '').toLowerCase();
+            if (rec.voiceId) {
+              onProgress({ step: 'ready', message: "Empreinte vocale prête !", pct: 100 });
+              return { success: true, voiceId: rec.voiceId, voiceUrl: publicUrl };
+            }
+            if (st.includes('fail') || (rec.errorCode && rec.errorCode >= 400)) {
+              throw new Error(sanitizeApiErrorMessage(rec.errorMessage, "La vérification vocale a échoué."));
+            }
+            if (st.includes('success') || rec.validateInfo || st === 'processing_validate_success') break;
           }
         }
+
+        onProgress({ step: 'generate', message: "Création de ton profil vocal...", pct: 70 });
+        const genData = await this.createCustomVoice({ taskId: valTaskId, verifyUrl: publicUrl, voiceName });
+        const genTaskId = (genData && genData.taskId) || valTaskId;
+
+        onProgress({ step: 'finalize', message: "Finalisation et enregistrement du profil vocal...", pct: 90 });
+        for (let j = 0; j < 20; j++) {
+          await new Promise(r => setTimeout(r, 2500));
+          const rec2 = await this.getVoiceRecordInfo(genTaskId);
+          if (rec2) {
+            if (rec2.voiceId) {
+              onProgress({ step: 'ready', message: "Empreinte vocale validée avec succès !", pct: 100 });
+              return { success: true, voiceId: rec2.voiceId, voiceUrl: publicUrl };
+            }
+            const st2 = String(rec2.status || '').toLowerCase();
+            if (st2.includes('fail') || (rec2.errorCode && rec2.errorCode >= 400)) {
+              throw new Error(sanitizeApiErrorMessage(rec2.errorMessage, "Échec lors de la création de la voix."));
+            }
+          }
+        }
+        return { success: true, voiceId: genTaskId, voiceUrl: publicUrl, isPending: true };
+      } catch (voiceErr) {
+        // Nettoyer immédiatement le fichier vocal téléversé dans Cloudflare R2 si le pipeline échoue
+        if (publicUrl && isCloudflareR2Url(publicUrl)) {
+          await deleteR2MediaUrls([publicUrl]).catch(() => {});
+        }
+        throw voiceErr;
       }
-      return { success: true, voiceId: genTaskId, voiceUrl: publicUrl, isPending: true };
     },
 
     executeStudioTool: async function({ toolKey, inputPrompt, audioUrl, creditCost = 1, options = {} }) {

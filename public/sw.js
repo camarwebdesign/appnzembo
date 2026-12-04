@@ -1,5 +1,5 @@
 // Nzembo PWA Service Worker (Network-First pour code applicatif & API)
-const CACHE_NAME = 'nzembo-cache-v5';
+const CACHE_NAME = 'nzembo-cache-v6';
 const STATIC_ASSETS = [
   '/manifest.json',
   '/favicon.svg',
@@ -26,7 +26,8 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
-  if (url.pathname.startsWith('/api/') || url.pathname === '/env.local.js') {
+  // Ne jamais intercepter les médias externes (Cloudflare R2, Range 206 audio/vidéo) ni les appels API
+  if (url.origin !== self.location.origin || url.pathname.startsWith('/api/') || url.pathname === '/env.local.js') {
     return;
   }
 

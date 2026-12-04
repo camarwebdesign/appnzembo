@@ -229,20 +229,29 @@
       return null;
     },
 
-    addUserInboxNotification: function({ title, subject = '', content = '', category = 'info', categoryLabel = 'Notification', badgeColor = '', target = '', dedupeKey = '', playSound = true, chimeType = 'default' } = {}) {
+    addUserInboxNotification: function({ id = '', title, subject = '', content = '', category = 'info', categoryLabel = 'Notification', badgeColor = '', target = '', dedupeKey = '', playSound = true, chimeType = 'default' } = {}) {
       const data = loadStore();
       const targetId = target || (data.userAccount && data.userAccount.id) || 'all';
       const cleanTitle = String(title || 'Notification Nzembo').trim();
       const cleanContent = String(content || cleanTitle).trim();
       if (!cleanContent) return null;
 
+      const normTitle = cleanTitle.toLowerCase().replace(/\s+/g, ' ');
+      const normContent = cleanContent.toLowerCase().replace(/\s+/g, ' ');
+      const cleanDedupe = String(dedupeKey || '').trim() || `local_${String(category || 'info').toLowerCase()}_${normTitle}_${normContent}`.slice(0, 190);
+
       const now = Date.now();
       const dup = (data.messages || []).find((m) => {
         if (!m) return false;
-        if (dedupeKey && m.dedupeKey === dedupeKey) return true;
-        return m.title === cleanTitle && m.content === cleanContent && (now - (Number(m.createdAtMs) || 0)) < 300000;
+        if (cleanDedupe && m.dedupeKey && m.dedupeKey === cleanDedupe) return true;
+        if (id && m.id === id) return true;
+        const mTitle = String(m.title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+        const mContent = String(m.content || '').trim().toLowerCase().replace(/\s+/g, ' ');
+        return mTitle === normTitle && mContent === normContent;
       });
-      if (dup) return dup;
+      if (dup) {
+        return { ...dup, _deduplicated: true };
+      }
 
       const badgeMap = {
         payment: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300',
@@ -253,8 +262,8 @@
       };
 
       const msg = {
-        id: 'usr_n_' + now + '_' + Math.random().toString(36).slice(2, 6),
-        dedupeKey: dedupeKey || '',
+        id: id || ('usr_n_' + now + '_' + Math.random().toString(36).slice(2, 6)),
+        dedupeKey: cleanDedupe,
         target: targetId,
         category: category === 'error' ? 'info' : category,
         categoryLabel: categoryLabel || 'Notification',
@@ -282,49 +291,147 @@
       return msg;
     },
 
-    mergeRemoteNotifications: function(remoteList) {
-      if (!Array.isArray(remoteList) || remoteList.length === 0) return loadStore().messages;
+    reconcileNotificationId: function(localId, remoteId, dedupeKey = '') {
+      if (!remoteId) return false;
+      const data = loadStore();
+      const idx = (data.messages || []).findIndex((m) =>
+        m && (
+          (localId && m.id === localId) ||
+          (dedupeKey && m.dedupeKey && m.dedupeKey === dedupeKey)
+        )
+      );
+      if (idx === -1) return false;
+      data.messages[idx].id = String(remoteId);
+      if (dedupeKey) data.messages[idx].dedupeKey = String(dedupeKey);
+      // Purger d'éventuels doublons portant le même remoteId
+      const seen = new Set();
+      data.messages = data.messages.filter((m) => {
+        if (!m || !m.id) return false;
+        if (seen.has(m.id)) return false;
+        seen.add(m.id);
+        return true;
+      });
+      saveStore(data);
+      return true;
+    },
+
+    mergeRemoteNotifications: function(remoteList, options = {}) {
+      if (!Array.isArray(remoteList)) return loadStore().messages;
+      const authoritative = options.authoritative !== false;
       const data = loadStore();
       const uid = (data.userAccount && data.userAccount.id) ? String(data.userAccount.id) : 'guest';
       const hadExisting = (data.messages || []).length > 0;
-      const existingIds = new Set((data.messages || []).map((m) => m.id));
+      const prevMessages = Array.isArray(data.messages) ? data.messages : [];
+
+      let pendingDel = new Set();
+      try {
+        const raw = sessionStorage.getItem('nzembo_pending_del_notifs');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) pendingDel = new Set(parsed.map(String));
+        }
+      } catch (e) {}
+
+      const prevById = new Map();
+      const prevByDedupe = new Map();
+      const prevByText = new Map();
+      for (const m of prevMessages) {
+        if (!m) continue;
+        if (m.id) prevById.set(String(m.id), m);
+        if (m.dedupeKey) prevByDedupe.set(String(m.dedupeKey), m);
+        const sig = `${String(m.title || '').trim().toLowerCase()}|${String(m.content || '').trim().toLowerCase()}`;
+        if (sig !== '|') prevByText.set(sig, m);
+      }
+
+      const nextMessages = [];
+      const seenIds = new Set();
+      const seenDedupe = new Set();
+      const seenText = new Set();
       let addedUnread = 0;
-      let added = 0;
+
       for (const r of remoteList) {
-        if (!r || !r.id || existingIds.has(r.id)) continue;
+        if (!r || !r.id) continue;
         if (r.is_error || r.isError || String(r.category || '').toLowerCase() === 'error') continue;
-        const readBy = Array.isArray(r.read_by) ? r.read_by : [];
-        const isUnread = !readBy.includes(uid) && !readBy.includes('current_user');
-        data.messages.push({
-          id: r.id,
+        const rId = String(r.id);
+        const rDedupe = String(r.dedupe_key || r.dedupeKey || '').trim();
+        if (pendingDel.has(rId) || (rDedupe && pendingDel.has(rDedupe))) continue;
+
+        const rTitle = String(r.title || 'Message Nzembo').trim();
+        const rContent = String(r.content || '').trim();
+        const textSig = `${rTitle.toLowerCase()}|${rContent.toLowerCase()}`;
+
+        if (seenIds.has(rId)) continue;
+        if (rDedupe && seenDedupe.has(rDedupe)) continue;
+        if (textSig !== '|' && seenText.has(textSig)) continue;
+
+        const matchedPrev = prevById.get(rId) || (rDedupe ? prevByDedupe.get(rDedupe) : null) || prevByText.get(textSig) || null;
+        const mergedReadBy = Array.from(new Set([
+          ...(Array.isArray(r.read_by) ? r.read_by : []),
+          ...(matchedPrev && Array.isArray(matchedPrev.readBy) ? matchedPrev.readBy : [])
+        ]));
+
+        const isNewItem = !matchedPrev;
+        const isUnread = !mergedReadBy.includes(uid) && !mergedReadBy.includes('current_user');
+        if (isNewItem && isUnread) addedUnread++;
+
+        nextMessages.push({
+          id: rId,
+          dedupeKey: rDedupe || (matchedPrev && matchedPrev.dedupeKey) || '',
           target: r.target || r.user_id || 'all',
           category: r.category || 'info',
           categoryLabel: r.category_label || 'Notification',
           badgeColor: r.badge_color || 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300',
-          title: r.title || 'Message Nzembo',
+          title: rTitle,
           subject: r.subject || '',
-          content: r.content || '',
+          content: rContent,
           date: r.created_at ? new Date(r.created_at).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : 'Récemment',
-          createdAtMs: r.created_at ? new Date(r.created_at).getTime() : Date.now(),
+          createdAtMs: r.created_at ? new Date(r.created_at).getTime() : (matchedPrev ? matchedPrev.createdAtMs : Date.now()),
           isError: false,
-          readBy,
-          likes: 0,
-          loves: 0,
-          fires: 0
+          readBy: mergedReadBy,
+          likes: matchedPrev ? (matchedPrev.likes || 0) : 0,
+          loves: matchedPrev ? (matchedPrev.loves || 0) : 0,
+          fires: matchedPrev ? (matchedPrev.fires || 0) : 0
         });
-        existingIds.add(r.id);
-        added++;
-        if (isUnread) addedUnread++;
+        seenIds.add(rId);
+        if (rDedupe) seenDedupe.add(rDedupe);
+        if (textSig !== '|') seenText.add(textSig);
       }
-      if (added > 0) {
-        data.messages.sort((a, b) => (Number(b.createdAtMs) || 0) - (Number(a.createdAtMs) || 0));
-        saveStore(data);
-        if (hadExisting && addedUnread > 0) {
-          const triggerChime = (window.NzemboStore && typeof window.NzemboStore.playChime === 'function')
-            ? window.NzemboStore.playChime
-            : playNotificationChime;
-          triggerChime('default');
+
+      // Conserver uniquement les notifications locales optimistes toutes récentes (< 20s) pas encore persistées en base
+      if (!authoritative) {
+        for (const m of prevMessages) {
+          if (!m || !m.id || seenIds.has(String(m.id))) continue;
+          const mDedupe = String(m.dedupeKey || '').trim();
+          const mSig = `${String(m.title || '').trim().toLowerCase()}|${String(m.content || '').trim().toLowerCase()}`;
+          if ((mDedupe && seenDedupe.has(mDedupe)) || (mSig !== '|' && seenText.has(mSig))) continue;
+          nextMessages.push(m);
+          seenIds.add(String(m.id));
         }
+      } else {
+        const now = Date.now();
+        for (const m of prevMessages) {
+          if (!m || !m.id) continue;
+          const mId = String(m.id);
+          if (!mId.startsWith('usr_n_')) continue;
+          if ((now - (Number(m.createdAtMs) || 0)) > 20000) continue;
+          const mDedupe = String(m.dedupeKey || '').trim();
+          const mSig = `${String(m.title || '').trim().toLowerCase()}|${String(m.content || '').trim().toLowerCase()}`;
+          if (pendingDel.has(mId) || (mDedupe && pendingDel.has(mDedupe))) continue;
+          if (seenIds.has(mId) || (mDedupe && seenDedupe.has(mDedupe)) || (mSig !== '|' && seenText.has(mSig))) continue;
+          nextMessages.push(m);
+          seenIds.add(mId);
+        }
+      }
+
+      nextMessages.sort((a, b) => (Number(b.createdAtMs) || 0) - (Number(a.createdAtMs) || 0));
+      data.messages = nextMessages.slice(0, 80);
+      saveStore(data);
+
+      if (hadExisting && addedUnread > 0) {
+        const triggerChime = (window.NzemboStore && typeof window.NzemboStore.playChime === 'function')
+          ? window.NzemboStore.playChime
+          : playNotificationChime;
+        triggerChime('default');
       }
       return data.messages;
     },
@@ -417,13 +524,38 @@
 
     deleteMessage: function (messageId) {
       const data = loadStore();
-      const idx = data.messages.findIndex((m) => m.id === messageId);
+      const idx = data.messages.findIndex((m) => m && m.id === messageId);
       if (idx !== -1) {
+        const removed = data.messages[idx];
         data.messages.splice(idx, 1);
+        try {
+          const raw = sessionStorage.getItem('nzembo_pending_del_notifs');
+          const arr = raw ? JSON.parse(raw) : [];
+          if (removed.id) arr.push(String(removed.id));
+          if (removed.dedupeKey) arr.push(String(removed.dedupeKey));
+          sessionStorage.setItem('nzembo_pending_del_notifs', JSON.stringify(Array.from(new Set(arr)).slice(-150)));
+        } catch (e) {}
         saveStore(data);
-        return true;
+        return removed;
       }
       return false;
+    },
+
+    clearAllMessages: function () {
+      const data = loadStore();
+      const removed = Array.isArray(data.messages) ? [...data.messages] : [];
+      try {
+        const raw = sessionStorage.getItem('nzembo_pending_del_notifs');
+        const arr = raw ? JSON.parse(raw) : [];
+        removed.forEach((m) => {
+          if (m && m.id) arr.push(String(m.id));
+          if (m && m.dedupeKey) arr.push(String(m.dedupeKey));
+        });
+        sessionStorage.setItem('nzembo_pending_del_notifs', JSON.stringify(Array.from(new Set(arr)).slice(-200)));
+      } catch (e) {}
+      data.messages = [];
+      saveStore(data);
+      return removed;
     },
 
     onSync: function (callback) {

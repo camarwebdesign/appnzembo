@@ -202,9 +202,14 @@ async function initDb() {
       subject VARCHAR(255) DEFAULT '',
       content TEXT NOT NULL,
       is_error BOOLEAN DEFAULT FALSE,
+      dedupe_key VARCHAR(200) DEFAULT NULL,
       read_by JSONB NOT NULL DEFAULT '[]'::jsonb,
+      deleted_by JSONB NOT NULL DEFAULT '[]'::jsonb,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
+
+    ALTER TABLE user_notifications ADD COLUMN IF NOT EXISTS dedupe_key VARCHAR(200) DEFAULT NULL;
+    ALTER TABLE user_notifications ADD COLUMN IF NOT EXISTS deleted_by JSONB NOT NULL DEFAULT '[]'::jsonb;
 
     CREATE TABLE IF NOT EXISTS admin_incidents (
       id VARCHAR(120) PRIMARY KEY,
@@ -274,7 +279,27 @@ async function initDb() {
     CREATE INDEX IF NOT EXISTS idx_visit_created ON visit_events (created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_otp_email_purpose ON otp_codes (LOWER(email), purpose);
     CREATE INDEX IF NOT EXISTS idx_explorer_created ON explorer_posts (created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_user_notifications_user_created ON user_notifications (user_id, created_at DESC);
   `);
+
+  // Déduplication idempotente des anciennes notifications en doublon avant création de l'index unique
+  await pool.query(`
+    DELETE FROM user_notifications a
+    USING user_notifications b
+    WHERE a.ctid < b.ctid
+      AND COALESCE(a.target, '') <> 'all'
+      AND a.user_id = b.user_id
+      AND (
+        (a.dedupe_key IS NOT NULL AND a.dedupe_key <> '' AND a.dedupe_key = b.dedupe_key)
+        OR (LOWER(TRIM(a.title)) = LOWER(TRIM(b.title)) AND LOWER(TRIM(a.content)) = LOWER(TRIM(b.content)))
+      );
+  `).catch(() => {});
+
+  await pool.query(`
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_user_notifications_user_dedupe
+    ON user_notifications (user_id, dedupe_key)
+    WHERE dedupe_key IS NOT NULL AND dedupe_key <> '';
+  `).catch(() => {});
 
   // Supprimer l'ancien compte fictif de démonstration s'il existe encore sans vrais achats/chansons
   await pool.query(`

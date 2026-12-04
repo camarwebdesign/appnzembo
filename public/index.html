@@ -5189,35 +5189,39 @@
       if (!file) return;
       if (file.type && !file.type.startsWith('image/') && !/\.(jpg|jpeg|png|webp|gif|heic|heif)$/i.test(file.name || '')) {
         triggerToast('Choisis une image JPG, PNG ou WEBP.', 'error');
+        if (event && event.target) event.target.value = '';
         return;
       }
 
+      const currentUser = (window.NzemboBackend && window.NzemboBackend.getCurrentUser) ? window.NzemboBackend.getCurrentUser() : null;
+      const previousAvatar = (currentUser && currentUser.avatar_url)
+        || (currentUser && currentUser.id ? localStorage.getItem('nzembo_user_avatar_' + currentUser.id) : '')
+        || localStorage.getItem('nzembo_user_avatar')
+        || '';
+      let previewUrl = '';
+
       try {
-        const previewUrl = URL.createObjectURL(file);
-        const currentUser = (window.NzemboBackend && window.NzemboBackend.getCurrentUser) ? window.NzemboBackend.getCurrentUser() : null;
+        previewUrl = URL.createObjectURL(file);
         renderProfileAvatarUI(previewUrl, (currentUser && currentUser.name) || 'U');
 
-        let savedUrl = '';
-        if (window.NzemboBackend && typeof window.NzemboBackend.updateUserAvatar === 'function') {
-          savedUrl = await window.NzemboBackend.updateUserAvatar(file);
-        } else {
-          savedUrl = await new Promise((resolve, reject) => {
-            const r = new FileReader();
-            r.onload = () => resolve(String(r.result || ''));
-            r.onerror = reject;
-            r.readAsDataURL(file);
-          });
-          try { localStorage.setItem('nzembo_user_avatar', savedUrl); } catch (e) {}
+        if (!window.NzemboBackend || typeof window.NzemboBackend.updateUserAvatar !== 'function') {
+          throw new Error("Service de téléversement indisponible. Aucune donnée n'a été enregistrée.");
         }
 
-        if (savedUrl) {
-          renderProfileAvatarUI(savedUrl, (currentUser && currentUser.name) || 'U');
+        const savedUrl = await window.NzemboBackend.updateUserAvatar(file);
+        if (!savedUrl || !/^https?:\/\//i.test(savedUrl)) {
+          throw new Error("Échec du téléversement de la photo de profil. Aucune donnée n'a été enregistrée.");
         }
-        try { URL.revokeObjectURL(previewUrl); } catch (e) {}
+
+        renderProfileAvatarUI(savedUrl, (currentUser && currentUser.name) || 'U');
         triggerToast('Photo de profil mise à jour !', 'success');
       } catch (err) {
         console.error('Erreur photo de profil:', err);
-        triggerToast(err.message || 'Impossible de mettre à jour la photo.', 'error');
+        renderProfileAvatarUI(previousAvatar, (currentUser && currentUser.name) || 'U');
+        triggerToast(err.message || "Échec du téléversement de la photo. Aucune donnée n'a été enregistrée.", 'error');
+      } finally {
+        if (previewUrl) { try { URL.revokeObjectURL(previewUrl); } catch (e) {} }
+        if (event && event.target) event.target.value = '';
       }
     }
     window.handleProfileAvatarUpload = handleProfileAvatarUpload;
@@ -5358,8 +5362,19 @@
             return window.userSongs || [];
           }
 
-          const dbCreations = sanitizeCreationList(rawDbResult).filter(s => !s.userId || String(s.userId) === String(resolvedUid));
-          const currentList = sanitizeCreationList(window.userSongs || userSongs || []).filter(s => !s.userId || String(s.userId) === String(resolvedUid));
+          const deletedIdsSet = window._deletedCreationIds || new Set();
+          const dbCreations = sanitizeCreationList(rawDbResult).filter(s =>
+            s &&
+            (!s.userId || String(s.userId) === String(resolvedUid)) &&
+            !deletedIdsSet.has(String(s.id || '')) &&
+            !deletedIdsSet.has(String(s.taskId || ''))
+          );
+          const currentList = sanitizeCreationList(window.userSongs || userSongs || []).filter(s =>
+            s &&
+            (!s.userId || String(s.userId) === String(resolvedUid)) &&
+            !deletedIdsSet.has(String(s.id || '')) &&
+            !deletedIdsSet.has(String(s.taskId || ''))
+          );
 
           if (dbCreations && dbCreations.length > 0) {
             const localById = new Map();
@@ -5400,12 +5415,17 @@
               if (s.taskId) seenIds.add(String(s.taskId));
             });
 
+            // Ne conserver côté local que les créations en cours très récentes (< 2 min) pas encore visibles en base, jamais les créations supprimées
+            const nowMs = Date.now();
             currentList.forEach(localSong => {
-              if (!localSong) return;
+              if (!localSong || localSong.hasFailed) return;
               if (localSong.userId && String(localSong.userId) !== String(resolvedUid)) return;
               const uid = localSong.id || localSong.taskId;
               if (!uid || seenIds.has(String(uid)) || (localSong.taskId && seenIds.has(String(localSong.taskId)))) return;
               if (localSong.isProcessing && String(localSong.taskId || '').startsWith('studio_')) return;
+              const createdMs = localSong.createdAt ? new Date(localSong.createdAt).getTime() : 0;
+              const isBrandNew = createdMs && (nowMs - createdMs) < 120000;
+              if (!isBrandNew) return;
               seenIds.add(String(uid));
               merged.push({ ...localSong, userId: resolvedUid });
             });
@@ -5419,17 +5439,13 @@
             if (typeof renderShorts === 'function') renderShorts();
             return merged;
           } else {
-            // Préserver toute création locale toute récente (< 5 min) et l'envoyer au backend plutôt que de l'effacer
+            // Si la base ne contient plus aucune création, ne conserver que d'éventuelles créations en cours < 2 min non supprimées
             const nowMs = Date.now();
             const recentLocal = currentList.filter(s => {
-              if (!s || s.hasFailed) return false;
+              if (!s || s.hasFailed || !s.isProcessing) return false;
+              if (String(s.taskId || '').startsWith('studio_')) return false;
               const createdMs = s.createdAt ? new Date(s.createdAt).getTime() : 0;
-              return createdMs && (nowMs - createdMs) < 300000;
-            });
-            recentLocal.forEach(s => {
-              if (window.NzemboBackend && typeof window.NzemboBackend.saveCreation === 'function') {
-                window.NzemboBackend.saveCreation({ ...s, userId: resolvedUid }).catch(() => {});
-              }
+              return createdMs && (nowMs - createdMs) < 120000;
             });
             persistUserSongs(recentLocal, resolvedUid);
             renderRecentSongs();
@@ -5718,7 +5734,7 @@
             category: 'cashout',
             categoryLabel: 'Retrait',
             badgeColor: 'emerald',
-            dedupeKey: 'cashout_' + Date.now(),
+            dedupeKey: 'cashout_' + String(res.wId || Date.now()),
             playSound: true,
             chimeType: 'money',
             syncBackend: true
@@ -5888,25 +5904,38 @@
 
     function deleteNotificationAction(msgId) {
       if (!window.NzemboStore) return;
-      showDeleteConfirmModal('Supprimer cette notification ? Cette action est définitive.', () => {
-        window.NzemboStore.deleteMessage(msgId);
+      showDeleteConfirmModal('Supprimer cette notification ? Cette action est définitive.', async () => {
+        const removed = window.NzemboStore.deleteMessage(msgId);
         renderNotificationsUI();
-        triggerToast('Notification supprimée.', 'info');
+        if (window.NzemboBackend && typeof window.NzemboBackend.deleteNotification === 'function') {
+          await window.NzemboBackend.deleteNotification(msgId, (removed && removed.dedupeKey) || '').catch(() => {});
+        }
+        triggerToast('Notification supprimée définitivement.', 'info');
       });
     }
 
-    function clearAllNotificationsAction() {
+    async function clearAllNotificationsAction() {
       if (!window.NzemboStore) return;
       const store = window.NzemboStore.get();
-      const currentUserId = store.userAccount.id;
-      const toDelete = (store.messages || []).filter(m => m.target === 'all' || m.target === currentUserId || m.target === 'active' || m.target === 'creators');
+      const authU = (window.NzemboBackend && typeof window.NzemboBackend.getCurrentUser === 'function') ? window.NzemboBackend.getCurrentUser() : null;
+      const currentUserId = (authU && authU.id) || (store.userAccount && store.userAccount.id) || 'guest';
+      const toDelete = (store.messages || []).filter(m =>
+        m && (!m.target || m.target === 'all' || m.target === currentUserId || m.target === 'guest' || m.target === 'active' || m.target === 'creators')
+      );
       if (toDelete.length === 0) {
         triggerToast('Aucune notification à supprimer.', 'info');
         return;
       }
-      toDelete.forEach(m => window.NzemboStore.deleteMessage(m.id));
+      if (typeof window.NzemboStore.clearAllMessages === 'function') {
+        window.NzemboStore.clearAllMessages();
+      } else {
+        toDelete.forEach(m => window.NzemboStore.deleteMessage(m.id));
+      }
       renderNotificationsUI();
-      triggerToast('Toutes les notifications ont été effacées.', 'info');
+      if (window.NzemboBackend && typeof window.NzemboBackend.clearAllNotifications === 'function') {
+        await window.NzemboBackend.clearAllNotifications(currentUserId).catch(() => {});
+      }
+      triggerToast('Toutes les notifications ont été supprimées définitivement.', 'info');
     }
 
     function openMessageReader(msgId) {
@@ -6935,11 +6964,26 @@
         if (typeof selectCoverOption === 'function') selectCoverOption('upload');
         // 3. Recadrage centré carré (1:1) automatique
         const cropped = await cropImageToSquare(file);
-        coverFile = cropped.blob || file;
-        customCoverPreviewUrl = cropped.previewUrl;
-        customCoverDataUrl = cropped.dataUrl || cropped.previewUrl;
+        const candidateBlob = cropped.blob || file;
 
-        // Aperçu immédiat dans l'interface
+        // 4. Enregistrement obligatoire sur Cloudflare R2 CDN (ne rien conserver si l'upload échoue)
+        const safeFileName = `cover_${Date.now()}_${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}.jpg`;
+        const r2Uploader = window.NzemboBackend && (window.NzemboBackend.uploadMediaToR2 || window.NzemboBackend.uploadMediaToSupabase);
+        if (typeof r2Uploader !== 'function') {
+          throw new Error("Service de téléversement indisponible. Réessaie.");
+        }
+        const publicUrl = await r2Uploader(candidateBlob, safeFileName, 'covers');
+        if (!publicUrl || !/^https?:\/\//i.test(publicUrl)) {
+          if (cropped.previewUrl) { try { URL.revokeObjectURL(cropped.previewUrl); } catch (e) {} }
+          throw new Error("Échec du téléversement de la pochette. Le fichier n'a pas été enregistré.");
+        }
+
+        coverFile = candidateBlob;
+        customCoverPreviewUrl = cropped.previewUrl || publicUrl;
+        customCoverCdnUrl = publicUrl;
+        customCoverDataUrl = publicUrl;
+
+        // Aperçu validé uniquement après succès réel de l'upload
         if (previewImg) previewImg.src = customCoverPreviewUrl;
         if (previewName) previewName.textContent = file.name;
         if (previewContainer) {
@@ -6948,21 +6992,25 @@
         }
         if (dropzone) dropzone.classList.add('hidden');
 
-        // 4. Enregistrement sur Supabase Storage CDN (bucket 'nzembo-media/covers')
-        const safeFileName = `cover_${Date.now()}_${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}.jpg`;
-        if (window.NzemboBackend && typeof window.NzemboBackend.uploadMediaToSupabase === 'function') {
-          const publicUrl = await window.NzemboBackend.uploadMediaToSupabase(coverFile, safeFileName, 'covers');
-          if (publicUrl && /^https?:\/\//i.test(publicUrl)) {
-            console.log('[Custom Cover] Hébergée sur CDN Supabase:', publicUrl);
-            customCoverCdnUrl = publicUrl;
-            customCoverDataUrl = publicUrl;
-          }
-        }
-
-        triggerToast('Photo recadrée en carré (1:1) et enregistrée !', 'success');
+        console.log('[Custom Cover] Hébergée sur Cloudflare R2:', publicUrl);
+        triggerToast('Photo recadrée en carré (1:1) et téléversée !', 'success');
       } catch (err) {
         console.error('Erreur traitement pochette personnalisée:', err);
-        triggerToast("Erreur de traitement de l'image. Réessaie.", "error");
+        coverFile = null;
+        customCoverDataUrl = null;
+        customCoverCdnUrl = null;
+        if (customCoverPreviewUrl) {
+          try { URL.revokeObjectURL(customCoverPreviewUrl); } catch (e) {}
+          customCoverPreviewUrl = null;
+        }
+        const fileInput = document.getElementById('input-custom-cover-file');
+        if (fileInput) fileInput.value = '';
+        if (previewContainer) {
+          previewContainer.classList.add('hidden');
+          previewContainer.classList.remove('flex');
+        }
+        if (dropzone) dropzone.classList.remove('hidden');
+        triggerToast(err.message || "Échec du téléversement de l'image. Le fichier n'a pas été enregistré.", "error");
       } finally {
         if (progressBox) progressBox.classList.add('hidden');
       }
@@ -9365,8 +9413,10 @@
           return;
         }
 
-        // Polling dynamique de la tâche réelle
+        // Polling dynamique de la tâche réelle (anti-chevauchement & notification unique)
         let elapsed = 0;
+        let pollInFlight = false;
+        let pollHandled = false;
         const pollTimer = setInterval(async () => {
           elapsed += 4;
 
@@ -9387,12 +9437,16 @@
             progressMsg.textContent = 'Téléchargement et mise en cache permanente...';
           }
 
+          if (pollHandled || pollInFlight) return;
+          pollInFlight = true;
           // Interrogation du statut réel
           try {
             const statusData = await window.NzemboBackend.pollMusicStatus(taskId);
             console.log('Statut création IA:', statusData.status);
 
+            if (pollHandled) return;
             if (statusData.completed && (statusData.audioUrl || statusData.audioUrl2)) {
+              pollHandled = true;
               clearInterval(pollTimer);
               progressBar.style.width = '100%';
               progressPct.textContent = '100%';
@@ -9429,7 +9483,7 @@
                       title: validatedTitle || 'Nzembo Master',
                       artist: recipient ? ('Pour ' + recipient) : 'Nzembo'
                     });
-                    if (generatedAiCover) finalCoverToUse = generatedAiCover;
+                    if (generatedAiCover && /^https?:\/\//i.test(generatedAiCover)) finalCoverToUse = generatedAiCover;
                   } catch (coverGenErr) {
                     console.warn('Génération pochette IA parcours Créer:', coverGenErr);
                   }
@@ -9454,6 +9508,7 @@
             }
 
             if (statusData.failed) {
+              pollHandled = true;
               clearInterval(pollTimer);
               stopWaitingMusic();
               document.getElementById('step-generating').classList.add('hidden');
@@ -9465,6 +9520,8 @@
             }
           } catch (pollErr) {
             console.warn('Polling audio tick failed:', pollErr);
+          } finally {
+            pollInFlight = false;
           }
 
           // Timeout de sécurité à 240 secondes (4 minutes réelles)
@@ -9654,7 +9711,7 @@
           category: 'creation',
           categoryLabel: 'Création prête',
           badgeColor: 'amber',
-          dedupeKey: 'finish_song_' + String(finishedSongObj.id || finishedSongObj.taskId || Date.now()),
+          dedupeKey: 'song_ready_' + String(finishedSongObj.taskId || finishedSongObj.id || Date.now()),
           playSound: true
         });
       }
@@ -9933,15 +9990,21 @@
       }
 
       let elapsed = 0;
+      let pollInFlight2 = false;
+      let pollHandled2 = false;
       const t = setInterval(async () => {
         elapsed += 4;
         const p = Math.min(96, Math.max(15, Math.floor((elapsed / 160) * 85) + 15));
         progressBar.style.width = p + '%';
         progressPct.textContent = p + '%';
 
+        if (pollHandled2 || pollInFlight2) return;
+        pollInFlight2 = true;
         try {
           const st = await window.NzemboBackend.pollMusicStatus(taskId);
+          if (pollHandled2) return;
           if (st.completed && (st.audioUrl || st.audioUrl2)) {
+            pollHandled2 = true;
             clearInterval(t);
             progressBar.style.width = '100%';
             progressPct.textContent = '100%';
@@ -9971,7 +10034,7 @@
                       title: computedTitle || 'Nzembo Master',
                       artist: recipient ? ('Pour ' + recipient) : 'Nzembo'
                     });
-                    if (generatedAiCover) finalLyricsCover = generatedAiCover;
+                    if (generatedAiCover && /^https?:\/\//i.test(generatedAiCover)) finalLyricsCover = generatedAiCover;
                   } catch (coverGenErr) {
                     console.warn('Génération pochette IA lyrics:', coverGenErr);
                   }
@@ -9983,6 +10046,7 @@
           }
 
           if (st.failed) {
+            pollHandled2 = true;
             clearInterval(t);
             stopWaitingMusic();
             document.getElementById('step-generating').classList.add('hidden');
@@ -9990,7 +10054,9 @@
             triggerToast(st.message || 'La régénération a échoué côté serveur.', 'error');
             return;
           }
-        } catch (err) {}
+        } catch (err) {} finally {
+          pollInFlight2 = false;
+        }
 
         if (elapsed > 240) {
           clearInterval(t);
@@ -10194,43 +10260,207 @@
     }
     window.publishToExplorerCommunity = publishToExplorerCommunity;
 
-    // Suppression universelle d'une création (audio, vidéo, pochette)
-    function deleteSongCreation(songId, skipNativeConfirm = true) {
+    // Retirer une chanson d'Explorer UNIQUEMENT pour son propriétaire (conserve la création dans « Mes créations » et sur Cloudflare R2)
+    function confirmRemoveFromExplorer(postId, originalSongId = '') {
+      const currentUser = (window.NzemboBackend && typeof window.NzemboBackend.getCurrentUser === 'function')
+        ? window.NzemboBackend.getCurrentUser()
+        : null;
+      const currentUid = (currentUser && currentUser.id) ? String(currentUser.id).trim() : '';
+      const targetPost = Array.isArray(communitySongs)
+        ? communitySongs.find(c => c && (String(c.id) === String(postId) || (originalSongId && String(c.originalSongId) === String(originalSongId))))
+        : null;
+      const postOwnerUid = targetPost ? String(targetPost.userId || targetPost.user_id || '').trim() : '';
+      if (!currentUid || !postOwnerUid || currentUid !== postOwnerUid) {
+        triggerToast("Seul le propriétaire de cette chanson peut la retirer d'Explorer.", 'error');
+        return;
+      }
+
+      const resolvedOrigId = String(originalSongId || (targetPost && targetPost.originalSongId) || '').trim();
+      showDeleteConfirmModal(
+        'Retirer cette chanson d\'Explorer ? Elle ne sera plus visible publiquement, mais restera conservée dans « Mes créations ».',
+        async () => {
+          await removeFromExplorerCommunity(postId, resolvedOrigId);
+        },
+        'Retirer d\'Explorer',
+        false
+      );
+    }
+    window.confirmRemoveFromExplorer = confirmRemoveFromExplorer;
+
+    async function removeFromExplorerCommunity(postId, originalSongId = '') {
+      if (!postId && !originalSongId) return;
+      const currentUser = (window.NzemboBackend && typeof window.NzemboBackend.getCurrentUser === 'function')
+        ? window.NzemboBackend.getCurrentUser()
+        : null;
+      const currentUid = (currentUser && currentUser.id) ? String(currentUser.id).trim() : '';
+      if (!currentUid) {
+        triggerToast("Connecte-toi pour retirer ta chanson d'Explorer.", 'error');
+        return;
+      }
+
+      const targetPost = Array.isArray(communitySongs)
+        ? communitySongs.find(c => c && (String(c.id) === String(postId) || (originalSongId && String(c.originalSongId) === String(originalSongId))))
+        : null;
+      const resolvedOrigId = String(originalSongId || (targetPost && targetPost.originalSongId) || '').trim();
+
+      if (window.NzemboBackend && typeof window.NzemboBackend.deleteExplorerPost === 'function') {
+        const res = await window.NzemboBackend.deleteExplorerPost(postId, resolvedOrigId);
+        if (!res || res.success === false) {
+          triggerToast((res && res.error) || "Seul le propriétaire peut retirer cette chanson d'Explorer.", 'error');
+          return;
+        }
+      }
+
+      // Arrêter la lecture dans Explorer si cette carte était en lecture
+      const cardId = `explorer-card-${postId}`;
+      if (typeof currentlyPlayingFeedCardId !== 'undefined' && currentlyPlayingFeedCardId === cardId) {
+        try {
+          if (typeof explorerAudioPlayer !== 'undefined' && explorerAudioPlayer) explorerAudioPlayer.pause();
+          const vidEl = document.getElementById(`feed-video-${cardId}`);
+          if (vidEl && typeof vidEl.pause === 'function') vidEl.pause();
+          currentlyPlayingFeedCardId = null;
+        } catch (e) {}
+      }
+
+      // Retirer UNIQUEMENT de la liste publique Explorer
+      if (Array.isArray(communitySongs)) {
+        communitySongs = communitySongs.filter(c =>
+          c &&
+          String(c.id) !== String(postId) &&
+          (!resolvedOrigId || String(c.originalSongId) !== resolvedOrigId)
+        );
+        window.communitySongs = communitySongs;
+        if (typeof persistCommunitySongs === 'function') persistCommunitySongs(communitySongs);
+      }
+
+      // Conserver intacte la création dans « Mes créations » en retirant uniquement le drapeau isPublic
+      const mySongs = (window.userSongs && Array.isArray(window.userSongs)) ? window.userSongs : (userSongs || []);
+      let touched = false;
+      mySongs.forEach(s => {
+        if (!s) return;
+        const matches = (resolvedOrigId && (String(s.id) === resolvedOrigId || String(s.taskId) === resolvedOrigId))
+          || String(s.id) === String(postId)
+          || String(s.taskId) === String(postId);
+        if (matches) {
+          s.isPublic = false;
+          if (s.metadata && typeof s.metadata === 'object') {
+            s.metadata.isPublic = false;
+            s.metadata.publishedToExplorer = false;
+            delete s.metadata.explorerPostId;
+          }
+          touched = true;
+        }
+      });
+      if (touched && typeof persistUserSongs === 'function') {
+        persistUserSongs(mySongs, currentUid);
+      }
+
+      if (typeof renderCommunityFeed === 'function') renderCommunityFeed(true);
+      if (typeof renderAllSongs === 'function') renderAllSongs();
+      triggerToast('Chanson retirée d\'Explorer (conservée dans « Mes créations »).', 'success');
+    }
+    window.removeFromExplorerCommunity = removeFromExplorerCommunity;
+
+    // Suppression universelle et définitive d'une création (Supabase, Neon, Explorer + Cloudflare R2)
+    async function deleteSongCreation(songId, skipNativeConfirm = true) {
       if (!skipNativeConfirm && !confirm('Supprimer ce morceau ? Cette action est définitive.')) return;
 
+      const curUser = (window.NzemboBackend && typeof window.NzemboBackend.getCurrentUser === 'function')
+        ? window.NzemboBackend.getCurrentUser()
+        : null;
+      const resolvedUid = (curUser && curUser.id) ? String(curUser.id).trim() : '';
+
+      // Capturer tous les IDs liés (id, taskId, explorerId) et URLs médias avant suppression locale afin de purger Supabase, Neon et Cloudflare R2
+      const deletedMediaUrls = [];
+      const relatedIdsSet = new Set([String(songId).trim()]);
+      let targetTaskId = '';
+      try {
+        const currentList = (window.userSongs && Array.isArray(window.userSongs)) ? window.userSongs : (typeof userSongs !== 'undefined' && Array.isArray(userSongs) ? userSongs : []);
+        const targetSong = currentList.find(s => s && (String(s.id) === String(songId) || String(s.taskId) === String(songId)));
+        const targetExp = Array.isArray(communitySongs)
+          ? communitySongs.find(c => c && (String(c.originalSongId) === String(songId) || String(c.id) === String(songId) || (targetSong && targetSong.taskId && String(c.originalSongId) === String(targetSong.taskId))))
+          : null;
+        if (targetSong) {
+          if (targetSong.id) relatedIdsSet.add(String(targetSong.id).trim());
+          if (targetSong.taskId) {
+            targetTaskId = String(targetSong.taskId).trim();
+            relatedIdsSet.add(targetTaskId);
+          }
+        }
+        if (targetExp) {
+          if (targetExp.id) relatedIdsSet.add(String(targetExp.id).trim());
+          if (targetExp.originalSongId) relatedIdsSet.add(String(targetExp.originalSongId).trim());
+        }
+        for (const src of [targetSong, targetExp]) {
+          if (!src) continue;
+          for (const u of [src.audioUrl, src.audioUrl2, src.videoUrl, src.vocalUrl, src.instrumentalUrl, src.albumCover, src.coverUrl, src.cover, src.metadata && src.metadata.customCoverUrl]) {
+            if (typeof u === 'string' && u.trim() && !deletedMediaUrls.includes(u.trim())) {
+              deletedMediaUrls.push(u.trim());
+            }
+          }
+        }
+      } catch (e) {}
+
+      const relatedIds = Array.from(relatedIdsSet).filter(Boolean);
+      window._deletedCreationIds = window._deletedCreationIds || new Set();
+      relatedIds.forEach(rid => window._deletedCreationIds.add(rid));
+
+      const matchesAnyDeleted = (item) => {
+        if (!item) return false;
+        return relatedIdsSet.has(String(item.id || ''))
+          || relatedIdsSet.has(String(item.taskId || ''))
+          || relatedIdsSet.has(String(item.originalSongId || ''));
+      };
+
       if (window.userSongs && Array.isArray(window.userSongs)) {
-        window.userSongs = window.userSongs.filter(s => s.id !== songId && s.taskId !== songId);
+        window.userSongs = window.userSongs.filter(s => !matchesAnyDeleted(s));
       }
       if (typeof userSongs !== 'undefined' && Array.isArray(userSongs)) {
-        userSongs = userSongs.filter(s => s.id !== songId && s.taskId !== songId);
+        userSongs = userSongs.filter(s => !matchesAnyDeleted(s));
       }
       if (typeof persistUserSongs === 'function') {
-        persistUserSongs(window.userSongs || userSongs || []);
+        persistUserSongs(window.userSongs || userSongs || [], resolvedUid);
       }
+
+      // Purger aussi d'éventuels caches NzemboStore
+      try {
+        if (window.NzemboStore && typeof window.NzemboStore.get === 'function' && typeof window.NzemboStore.save === 'function') {
+          const stData = window.NzemboStore.get();
+          if (stData && Array.isArray(stData.userSongs)) {
+            stData.userSongs = stData.userSongs.filter(s => !matchesAnyDeleted(s));
+            window.NzemboStore.save(stData);
+          }
+        }
+      } catch (e) {}
 
       // Retirer également d'Explorer si ce morceau y avait été publié
       if (Array.isArray(communitySongs)) {
-        communitySongs = communitySongs.filter(c => c && c.originalSongId !== songId && c.id !== songId);
+        communitySongs = communitySongs.filter(c => !matchesAnyDeleted(c));
+        window.communitySongs = communitySongs;
         if (typeof persistCommunitySongs === 'function') persistCommunitySongs(communitySongs);
       }
 
       // Si le morceau supprimé était en cours de lecture, arrêter le lecteur
-      if (window._activePlayingSongId && String(window._activePlayingSongId) === String(songId)) {
+      if (window._activePlayingSongId && relatedIdsSet.has(String(window._activePlayingSongId))) {
         if (typeof closeFloatingPlayer === 'function') closeFloatingPlayer();
       }
 
-      // ── SUPPRESSION SYNCHRONE DANS SUPABASE CLOUD & NEON ──
+      // Mise à jour UI immédiate
+      renderRecentSongs();
+      renderAllSongs();
+      if (typeof renderCommunityFeed === 'function') renderCommunityFeed(true);
+      if (typeof renderShorts === 'function') renderShorts();
+      triggerToast('Création supprimée définitivement.', 'info');
+
+      // ── SUPPRESSION DÉFINITIVE DANS CLOUDFLARE R2, SUPABASE & NEON ──
       if (window.NzemboBackend && typeof window.NzemboBackend.deleteCreation === 'function') {
-        window.NzemboBackend.deleteCreation(songId).catch(function(e) {
+        await window.NzemboBackend.deleteCreation(songId, deletedMediaUrls, {
+          taskId: targetTaskId,
+          relatedIds
+        }).catch(function(e) {
           console.warn('Suppression creation:', e.message);
         });
       }
-
-      renderRecentSongs();
-      renderAllSongs();
-      if (typeof renderCommunityFeed === 'function') renderCommunityFeed();
-      if (typeof renderShorts === 'function') renderShorts();
-      triggerToast('Création supprimée avec succès.', 'info');
     }
     window.deleteSongCreation = deleteSongCreation;
 
@@ -10736,17 +10966,18 @@
 
       try {
         const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.92));
-        if (blob && window.NzemboBackend && typeof window.NzemboBackend.uploadMediaToSupabase === 'function') {
-          const cdnCover = await window.NzemboBackend.uploadMediaToSupabase(blob, 'ai_cover_' + Date.now() + '.jpg', 'covers');
+        const r2Uploader = window.NzemboBackend && (window.NzemboBackend.uploadMediaToR2 || window.NzemboBackend.uploadMediaToSupabase);
+        if (blob && typeof r2Uploader === 'function') {
+          const cdnCover = await r2Uploader(blob, 'ai_cover_' + Date.now() + '.jpg', 'covers');
           if (cdnCover && /^https?:\/\//i.test(cdnCover)) {
-            console.log('[generateHDCoverArt] Pochette IA hébergée sur Supabase Storage CDN:', cdnCover);
+            console.log('[generateHDCoverArt] Pochette IA hébergée sur Cloudflare R2:', cdnCover);
             return cdnCover;
           }
         }
-        return canvas.toDataURL('image/jpeg', 0.92);
+        return '';
       } catch (corsErr) {
-        console.warn('Export canvas impossible, renvoi image directe:', corsErr);
-        return directFallbackUrl || aiImageUrl;
+        console.warn('Export canvas impossible:', corsErr);
+        return '';
       }
     }
     window.generateHDCoverArt = generateHDCoverArt;
@@ -12020,17 +12251,24 @@
         window._activeBackgroundPollers[taskId] = true;
 
         let elapsed = 0;
+        let bgInFlight = false;
+        let bgHandled = false;
         const bgTimer = setInterval(async () => {
           elapsed += 4;
+          if (bgHandled || bgInFlight) return;
+          bgInFlight = true;
           try {
             if (!window.NzemboBackend || !window.NzemboBackend.pollMusicStatus) {
+              bgHandled = true;
               clearInterval(bgTimer);
               delete window._activeBackgroundPollers[taskId];
               return;
             }
 
             const statusData = await window.NzemboBackend.pollMusicStatus(taskId);
+            if (bgHandled) return;
             if (statusData.completed && (statusData.audioUrl || statusData.audioUrl2)) {
+              bgHandled = true;
               clearInterval(bgTimer);
               delete window._activeBackgroundPollers[taskId];
 
@@ -12091,7 +12329,7 @@
                 } catch (e) {}
               }
 
-              // Notification dans la boîte de réception utilisateur (avec son discret & compteur)
+              // Notification unique (clé canonique partagée avec finishSongGeneration et startBackgroundProgressPolling)
               if (typeof pushUserInboxAlert === 'function') {
                 pushUserInboxAlert({
                   title: titleText || ('Pour ' + (recipient || 'toi')),
@@ -12100,7 +12338,7 @@
                   category: 'creation',
                   categoryLabel: 'Chanson prête',
                   badgeColor: 'amber',
-                  dedupeKey: 'bg_song_done_' + String(taskId || songId || ''),
+                  dedupeKey: 'song_ready_' + String(taskId || songId || ''),
                   playSound: true
                 });
               }
@@ -12108,18 +12346,18 @@
             }
 
             if (statusData.failed) {
+              bgHandled = true;
               clearInterval(bgTimer);
               delete window._activeBackgroundPollers[taskId];
               if (window.userSongs && Array.isArray(userSongs)) {
-                const target = userSongs.find(s => s.taskId === taskId || s.id === songId);
-                if (target) {
-                  target.isProcessing = false;
-                  target.hasFailed = true;
-                  target.errorMessage = '';
-                }
+                window.userSongs = userSongs.filter(s => s && s.taskId !== taskId && s.id !== songId);
+                userSongs = window.userSongs;
                 if (typeof persistUserSongs === 'function') persistUserSongs(userSongs);
                 if (typeof renderAllSongs === 'function') renderAllSongs();
                 if (typeof renderRecentSongs === 'function') renderRecentSongs();
+              }
+              if (window.NzemboBackend && typeof window.NzemboBackend.deleteCreation === 'function') {
+                window.NzemboBackend.deleteCreation(songId || taskId, [], { taskId }).catch(() => {});
               }
               if (typeof reportAppErrorToAdmin === 'function') {
                 reportAppErrorToAdmin(statusData.message || statusData.error || 'Échec de la génération audio en arrière-plan', 'Échec génération audio', { taskId, songId, title: titleText });
@@ -12128,6 +12366,8 @@
             }
           } catch (e) {
             console.warn('Background poller tick error:', e);
+          } finally {
+            bgInFlight = false;
           }
 
           if (elapsed > 300) {
@@ -13136,6 +13376,10 @@
             artist: artArtist
           });
 
+          if (!coverDataUrl || !/^https?:\/\//i.test(coverDataUrl)) {
+            throw new Error("Échec du téléversement de la pochette vers le stockage. Aucune entrée n'a été enregistrée.");
+          }
+
           pBar.style.width = '100%';
           pPct.textContent = '100%';
           pMsg.textContent = 'Pochette prête !';
@@ -13171,6 +13415,7 @@
             if (!uploadedRemote || !/^https?:\/\//i.test(uploadedRemote)) {
               throw new Error('Envoi du fichier audio impossible pour le moment.');
             }
+            window._lastUploadedStudioTempUrl = uploadedRemote;
             audioUrlVal = uploadedRemote;
             const urlInput = document.getElementById('modal-tool-audio-url');
             if (urlInput) urlInput.value = uploadedRemote;
@@ -13285,7 +13530,14 @@
           _activeTaskPollInterval = null;
         }
         document.getElementById('header-bg-task-pill')?.classList.add('hidden');
-        // Purger immédiatement l'entrée temporaire _rtTaskId en cas d'erreur de validation/lancement
+        // Purger immédiatement l'entrée temporaire _rtTaskId et tout fichier téléversé orphelin en cas d'erreur de validation/lancement
+        if (window._lastUploadedStudioTempUrl) {
+          const orphanUploadUrl = window._lastUploadedStudioTempUrl;
+          window._lastUploadedStudioTempUrl = '';
+          if (window.NzemboBackend && typeof window.NzemboBackend.deleteR2MediaUrls === 'function') {
+            window.NzemboBackend.deleteR2MediaUrls([orphanUploadUrl]).catch(() => {});
+          }
+        }
         if (typeof _rtTaskId !== 'undefined') {
           if (window.userSongs) {
             window.userSongs = userSongs.filter(s => s.id !== _rtTaskId && s.taskId !== _rtTaskId);
@@ -13315,6 +13567,13 @@
           _activeTaskPollInterval = null;
         }
         document.getElementById('header-bg-task-pill')?.classList.add('hidden');
+        if (window._lastUploadedStudioTempUrl) {
+          const orphanUploadUrl = window._lastUploadedStudioTempUrl;
+          window._lastUploadedStudioTempUrl = '';
+          if (window.NzemboBackend && typeof window.NzemboBackend.deleteR2MediaUrls === 'function') {
+            window.NzemboBackend.deleteR2MediaUrls([orphanUploadUrl]).catch(() => {});
+          }
+        }
         // Nettoyer l'entrée pending si échec de validation
         if (window.userSongs) {
           window.userSongs = userSongs.filter(s => s.id !== _rtTaskId && s.taskId !== _rtTaskId);
@@ -13330,6 +13589,7 @@
         triggerToast('Impossible de lancer la tâche. Vérifie tes paramètres et crédits.', 'error');
         return;
       }
+      window._lastUploadedStudioTempUrl = '';
 
       // Associer le vrai taskId moteur à l'entrée créée dans userSongs ET dans Supabase PostgreSQL
       if (taskResult.taskId && window.userSongs) {
@@ -13877,8 +14137,30 @@
             if (window.NzemboStore && typeof window.NzemboStore.playChime === 'function') {
               window.NzemboStore.playChime('money');
             }
+            // Une seule notification autoritaire par dépôt (créée côté backend avec dedupe_key = payment_ok_<orderId>)
+            let fetchedPaymentNotif = false;
             if (window.NzemboBackend && typeof window.NzemboBackend.fetchNotifications === 'function') {
-              window.NzemboBackend.fetchNotifications().then(() => renderNotificationsUI()).catch(() => {});
+              try {
+                const list = await window.NzemboBackend.fetchNotifications();
+                if (Array.isArray(list) && list.some(n => n && (n.dedupe_key === ('payment_ok_' + String(orderId)) || String(n.content || '').includes(String(orderId))))) {
+                  fetchedPaymentNotif = true;
+                }
+                renderNotificationsUI();
+              } catch (e) {}
+            }
+            if (!fetchedPaymentNotif && typeof pushUserInboxAlert === 'function') {
+              pushUserInboxAlert({
+                title: 'Crédits ajoutés à ton compte',
+                subject: `+${added} crédits disponibles`,
+                content: `Ton paiement SasPay (${orderId}) a été confirmé. Nouveau solde : ${userCredits} crédits.`,
+                category: 'payment',
+                categoryLabel: 'Paiement validé',
+                badgeColor: 'emerald',
+                dedupeKey: 'payment_ok_' + String(orderId || ''),
+                playSound: false,
+                chimeType: 'money',
+                syncBackend: true
+              });
             }
           } else {
             userCredits = finalBalance;
@@ -13887,20 +14169,6 @@
 
           updateCreditDisplays(userCredits);
           updateReferralProfileUI();
-          if (typeof pushUserInboxAlert === 'function') {
-            pushUserInboxAlert({
-              title: 'Paiement confirmé',
-              subject: 'Recharge de crédits effectuée',
-              content: `Paiement SasPay confirmé : +${added} crédits ajoutés. Nouveau solde : ${userCredits} crédits.`,
-              category: 'payment',
-              categoryLabel: 'Paiement reçu',
-              badgeColor: 'emerald',
-              dedupeKey: 'saspay_ok_' + String(orderId || ''),
-              playSound: true,
-              chimeType: 'money',
-              syncBackend: false
-            });
-          }
           try {
             window.history.replaceState(null, '', window.location.pathname + '#credits');
           } catch (e) {}
@@ -14739,15 +15007,23 @@
             chimeType
           });
         }
-        if (syncBackend && savedMsg && window.NzemboBackend && typeof window.NzemboBackend.pushNotification === 'function') {
+        // Envoyer au backend UNE SEULE FOIS uniquement si la notification n'était pas déjà dédupliquée
+        if (syncBackend && savedMsg && !savedMsg._deduplicated && window.NzemboBackend && typeof window.NzemboBackend.pushNotification === 'function') {
+          const finalDedupeKey = savedMsg.dedupeKey || dedupeKey || '';
           window.NzemboBackend.pushNotification({
             title,
             subject: subject || title,
             content: content || title,
             category,
             categoryLabel,
-            badgeColor,
+            badgeColor: savedMsg.badgeColor || badgeColor,
+            dedupeKey: finalDedupeKey,
             isError: false
+          }).then((res) => {
+            if (res && res.id && window.NzemboStore && typeof window.NzemboStore.reconcileNotificationId === 'function') {
+              window.NzemboStore.reconcileNotificationId(savedMsg.id, res.id, finalDedupeKey);
+              if (typeof renderNotificationsUI === 'function') renderNotificationsUI();
+            }
           }).catch(() => {});
         }
         if (typeof renderNotificationsUI === 'function') {
@@ -14957,8 +15233,13 @@
         if (downloadHref && !songData.isExplorerOnly) {
           dlBtn.classList.remove('hidden');
           dlBtn.onclick = () => {
-            if (typeof downloadAudioFile === 'function') {
-              downloadAudioFile(downloadHref, `${title}.${isVideoOnly ? 'mp4' : 'mp3'}`);
+            const cleanDlName = (typeof cleanDownloadFileName === 'function')
+              ? cleanDownloadFileName(title, isVideoOnly ? 'mp4' : 'mp3')
+              : `${title}.${isVideoOnly ? 'mp4' : 'mp3'}`;
+            if (typeof triggerInAppDownload === 'function') {
+              triggerInAppDownload(downloadHref, cleanDlName);
+            } else if (typeof downloadAudioFile === 'function') {
+              downloadAudioFile(downloadHref, cleanDlName);
             } else {
               window.open(downloadHref, '_blank');
             }
@@ -16026,9 +16307,16 @@
         return;
       }
 
+      const activeAuthUser = (window.NzemboBackend && typeof window.NzemboBackend.getCurrentUser === 'function')
+        ? window.NzemboBackend.getCurrentUser()
+        : null;
+      const activeUid = (activeAuthUser && activeAuthUser.id) ? String(activeAuthUser.id).trim() : '';
+
       container.innerHTML = filtered.map((s) => {
         const isLiked = likedSet.has(s.id);
         const isFavorited = favoriteSet.has(String(s.id));
+        const postOwnerUid = String(s.userId || s.user_id || '').trim();
+        const isOwner = Boolean(activeUid && postOwnerUid && activeUid === postOwnerUid);
         const coverImg = s.cover || s.albumCover || getDefaultSongCover(s.style, s.occasion);
         const cardId = `explorer-card-${s.id}`;
         const likeCount = Number(s.likes) || 0;
@@ -16124,6 +16412,18 @@
                   </div>
                   <span class="text-[10px] font-medium text-white drop-shadow-sm">${isEn ? 'Share' : 'Partager'}</span>
                 </button>
+
+                ${isOwner ? `
+                <!-- Bouton Retirer d'Explorer (visible UNIQUEMENT pour le propriétaire de cette chanson) -->
+                <button type="button" onclick="confirmRemoveFromExplorer('${escapeHtmlAttr(s.id)}', '${escapeHtmlAttr(s.originalSongId || '')}')" id="btn-unpublish-${escapeHtmlAttr(s.id)}" class="flex flex-col items-center gap-0.5 group cursor-pointer" title="${isEn ? 'Remove from Explore (keeps track in My Creations)' : 'Retirer d\'Explorer (conservée dans Mes créations)'}">
+                  <div class="w-10 h-10 rounded-full bg-rose-600/80 hover:bg-rose-600 backdrop-blur-md border border-rose-300/40 flex items-center justify-center text-white group-hover:scale-110 transition-transform shadow-md">
+                    <svg class="w-5 h-5 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
+                    </svg>
+                  </div>
+                  <span class="text-[9px] font-bold text-rose-200 drop-shadow-sm max-w-[68px] text-center leading-tight">${isEn ? 'Remove' : 'Retirer'}</span>
+                </button>
+                ` : ''}
               </div>
             </div>
           </div>
@@ -17004,12 +17304,16 @@
       if (!taskInfo || !taskInfo.taskId) return;
       if (_activeTaskPollInterval) clearInterval(_activeTaskPollInterval);
 
+      let activePollInFlight = false;
+      let activePollHandled = false;
       _activeTaskPollInterval = setInterval(async () => {
-        if (!_activeBackgroundTask || _activeBackgroundTask.completed) {
+        if (activePollHandled || !_activeBackgroundTask || _activeBackgroundTask.completed) {
           clearInterval(_activeTaskPollInterval);
           _activeTaskPollInterval = null;
           return;
         }
+        if (activePollInFlight) return;
+        activePollInFlight = true;
 
         try {
           const pollFn = (window.NzemboBackend && window.NzemboBackend.pollStudioTask)
@@ -17018,8 +17322,10 @@
 
           if (!pollFn) return;
           const statusResult = await pollFn(_activeBackgroundTask.taskId, _activeBackgroundTask.toolType || 'generate');
+          if (activePollHandled) return;
 
           if (statusResult.completed) {
+            activePollHandled = true;
             clearInterval(_activeTaskPollInterval);
             _activeTaskPollInterval = null;
             _activeBackgroundTask.completed = true;
@@ -17028,7 +17334,7 @@
             updateHeaderBackgroundTaskPill(null);
             closeCreationProgressModal();
 
-            // Notification dans la boîte de réception utilisateur (sans toast flottant)
+            // Notification unique dans la boîte de réception utilisateur (sans toast flottant)
             const toolType = _activeBackgroundTask.toolType || 'music';
             let successMsg = 'Ton morceau est prêt dans « Mes créations ».';
             if (toolType === 'lyrics' || toolType === 'lyrics_gen') successMsg = 'Tes paroles sont prêtes dans « Mes créations ».';
@@ -17044,7 +17350,7 @@
                 category: 'creation',
                 categoryLabel: 'Création prête',
                 badgeColor: 'amber',
-                dedupeKey: 'task_done_' + String(_activeBackgroundTask.taskId || _activeBackgroundTask.songId || Date.now()),
+                dedupeKey: 'song_ready_' + String(_activeBackgroundTask.taskId || _activeBackgroundTask.songId || Date.now()),
                 playSound: true
               });
             }
@@ -17079,6 +17385,7 @@
               openArtifact();
             }
           } else if (statusResult.failed) {
+            activePollHandled = true;
             clearInterval(_activeTaskPollInterval);
             _activeTaskPollInterval = null;
             _activeBackgroundTask.failed = true;
@@ -17112,6 +17419,8 @@
           }
         } catch (pollErr) {
           console.warn('Suivi tâche en cours:', pollErr);
+        } finally {
+          activePollInFlight = false;
         }
       }, 5000);
     }

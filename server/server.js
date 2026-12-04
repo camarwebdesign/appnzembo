@@ -10,6 +10,7 @@ dotenv.config({ path: path.join(__dirname, '.env') });
 const { pool, query, initDb } = require('./db');
 const { registerSaspayRoutes } = require('./saspay');
 const { renderOtpEmailHtml, renderCollabInviteEmailHtml, sendNzemboEmail } = require('./emails');
+const r2Storage = require('./r2');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -323,12 +324,358 @@ function registerEngineProxyRoutes(targetApp) {
 
 registerEngineProxyRoutes(app);
 
+// ======================= STOCKAGE MÉDIAS CLOUDFLARE R2 (CÔTÉ SERVEUR UNIQUEMENT) =======================
+function sanitizePersistableMediaUrl(rawUrl, { allowSvgDataUri = false } = {}) {
+  const val = String(rawUrl || '').trim();
+  if (!val) return '';
+  if (/^blob:/i.test(val)) return '';
+  if (/^data:/i.test(val)) {
+    if (allowSvgDataUri && /^data:image\/svg\+xml/i.test(val)) return val;
+    return '';
+  }
+  return val;
+}
+
+function buildSupabaseOrFilter(candidateIds = []) {
+  const cleanIds = Array.from(new Set(
+    (Array.isArray(candidateIds) ? candidateIds : [candidateIds])
+      .map(x => String(x || '').trim())
+      .filter(x => x && !/[(),\s]/.test(x))
+  ));
+  if (cleanIds.length === 0) return '';
+  const parts = [];
+  for (const cid of cleanIds) {
+    parts.push(`id.eq.${cid}`, `task_id.eq.${cid}`);
+  }
+  return `(${parts.join(',')})`;
+}
+
+async function collectSupabaseCreationMediaUrls(candidateIds, authHeader = '') {
+  const urls = [];
+  const ownerIds = new Set();
+  const matchedIds = new Set();
+  try {
+    const { url: sbUrl, anonKey } = getSupabaseEnv();
+    const orFilter = buildSupabaseOrFilter(candidateIds);
+    if (!sbUrl || !anonKey || !orFilter) return { urls, ownerUserId: '', ownerIds: [], matchedIds: [] };
+    const bearer = (authHeader && /^Bearer\s+/i.test(authHeader)) ? authHeader : `Bearer ${anonKey}`;
+    const res = await fetch(
+      `${sbUrl}/rest/v1/creations?select=id,task_id,user_id,audio_url,audio_url_2,video_url,vocal_url,instrumental_url,cover_url,album_cover,metadata&or=${encodeURIComponent(orFilter)}&limit=20`,
+      { headers: { apikey: anonKey, Authorization: bearer } }
+    );
+    if (res.ok) {
+      const rows = await res.json().catch(() => []);
+      if (Array.isArray(rows)) {
+        for (const r of rows) {
+          if (!r) continue;
+          if (r.id) matchedIds.add(String(r.id));
+          if (r.task_id) matchedIds.add(String(r.task_id));
+          if (r.user_id) ownerIds.add(String(r.user_id).trim());
+          urls.push(...r2Storage.extractMediaUrlsFromRecord(r));
+        }
+      }
+    }
+  } catch {}
+  const ownerList = Array.from(ownerIds);
+  return {
+    urls: Array.from(new Set(urls)),
+    ownerUserId: ownerList[0] || '',
+    ownerIds: ownerList,
+    matchedIds: Array.from(matchedIds),
+  };
+}
+
+async function deleteSupabaseCreationsRows(candidateIds, authHeader = '', expectedUserId = '') {
+  try {
+    const { url: sbUrl, anonKey } = getSupabaseEnv();
+    const orFilter = buildSupabaseOrFilter(candidateIds);
+    if (!sbUrl || !anonKey || !orFilter || !authHeader || !/^Bearer\s+/i.test(authHeader)) {
+      return { attempted: false, deleted: false };
+    }
+    const userFilter = expectedUserId && /^[0-9a-f-]{36}$/i.test(expectedUserId)
+      ? `&user_id=eq.${encodeURIComponent(expectedUserId)}`
+      : '';
+    const res = await fetch(
+      `${sbUrl}/rest/v1/creations?or=${encodeURIComponent(orFilter)}${userFilter}`,
+      {
+        method: 'DELETE',
+        headers: {
+          apikey: anonKey,
+          Authorization: authHeader,
+          Prefer: 'return=representation',
+        },
+      }
+    );
+    const body = await res.json().catch(() => []);
+    return {
+      attempted: true,
+      deleted: res.ok,
+      count: Array.isArray(body) ? body.length : 0,
+      status: res.status,
+    };
+  } catch (err) {
+    return { attempted: true, deleted: false, error: err.message };
+  }
+}
+
+async function unpublishSupabaseCreationMetadata(candidateIds, authHeader = '', expectedUserId = '') {
+  try {
+    const { url: sbUrl, anonKey } = getSupabaseEnv();
+    const orFilter = buildSupabaseOrFilter(candidateIds);
+    if (!sbUrl || !anonKey || !orFilter || !authHeader || !/^Bearer\s+/i.test(authHeader)) {
+      return { attempted: false, updated: false };
+    }
+    const userFilter = expectedUserId && /^[0-9a-f-]{36}$/i.test(expectedUserId)
+      ? `&user_id=eq.${encodeURIComponent(expectedUserId)}`
+      : '';
+    const selRes = await fetch(
+      `${sbUrl}/rest/v1/creations?select=id,user_id,metadata&or=${encodeURIComponent(orFilter)}${userFilter}&limit=10`,
+      { headers: { apikey: anonKey, Authorization: authHeader } }
+    );
+    if (!selRes.ok) return { attempted: true, updated: false, status: selRes.status };
+    const rows = await selRes.json().catch(() => []);
+    if (!Array.isArray(rows) || rows.length === 0) return { attempted: true, updated: false, count: 0 };
+
+    let updatedCount = 0;
+    for (const row of rows) {
+      if (expectedUserId && row.user_id && String(row.user_id) !== String(expectedUserId)) continue;
+      const curMeta = (row.metadata && typeof row.metadata === 'object') ? { ...row.metadata } : {};
+      curMeta.isPublic = false;
+      curMeta.publishedToExplorer = false;
+      delete curMeta.explorerPostId;
+      const patchRes = await fetch(
+        `${sbUrl}/rest/v1/creations?id=eq.${encodeURIComponent(row.id)}${userFilter}`,
+        {
+          method: 'PATCH',
+          headers: {
+            apikey: anonKey,
+            Authorization: authHeader,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ metadata: curMeta }),
+        }
+      );
+      if (patchRes.ok) updatedCount++;
+    }
+    return { attempted: true, updated: updatedCount > 0, count: updatedCount };
+  } catch (err) {
+    return { attempted: true, updated: false, error: err.message };
+  }
+}
+
+async function purgeCreationMediaFromR2(creationIds, { extraMediaUrls = [], reqUserId = '', authHeader = '', preCollectedUrls = [], preCollectedOwners = [] } = {}) {
+  const idList = Array.from(new Set(
+    (Array.isArray(creationIds) ? creationIds : [creationIds])
+      .map(x => String(x || '').trim())
+      .filter(Boolean)
+  ));
+  if (idList.length === 0 || !r2Storage.isR2Configured()) {
+    return { deletedKeys: [], errors: [] };
+  }
+  const collected = Array.isArray(preCollectedUrls) ? [...preCollectedUrls] : [];
+  const ownerIds = new Set(Array.isArray(preCollectedOwners) ? preCollectedOwners.filter(Boolean) : []);
+  if (reqUserId) ownerIds.add(String(reqUserId).trim());
+
+  try {
+    const sRes = await query(
+      `SELECT id, user_id, task_id, audio_url, audio_url_2, video_url, vocal_url, instrumental_url, cover_url, album_cover, metadata
+       FROM songs WHERE id = ANY($1::text[]) OR task_id = ANY($1::text[])`,
+      [idList]
+    );
+    for (const row of (sRes.rows || [])) {
+      if (row.user_id) ownerIds.add(String(row.user_id).trim());
+      collected.push(...r2Storage.extractMediaUrlsFromRecord(row));
+    }
+  } catch {}
+
+  try {
+    const eRes = await query(
+      `SELECT id, original_song_id, user_id, audio_url, video_url, cover_url
+       FROM explorer_posts WHERE id = ANY($1::text[]) OR original_song_id = ANY($1::text[])`,
+      [idList]
+    );
+    for (const row of (eRes.rows || [])) {
+      if (row.user_id) ownerIds.add(String(row.user_id).trim());
+      collected.push(...r2Storage.extractMediaUrlsFromRecord(row));
+    }
+  } catch {}
+
+  const sbData = await collectSupabaseCreationMediaUrls(idList, authHeader);
+  for (const oid of (sbData.ownerIds || [])) ownerIds.add(oid);
+  collected.push(...sbData.urls);
+
+  // Accepter les URLs R2 complémentaires fournies lors de la suppression si elles appartiennent au propriétaire, au dossier anonyme d'upload ou à l'identifiant supprimé
+  if (Array.isArray(extraMediaUrls) && extraMediaUrls.length > 0) {
+    const safeIdTokens = idList.map(x => x.replace(/[^a-zA-Z0-9._-]+/g, '_')).filter(Boolean);
+    for (const candidate of extraMediaUrls) {
+      const key = r2Storage.extractR2KeyFromUrl(candidate);
+      if (!key) continue;
+      const parts = key.split('/');
+      const keyOwner = parts[1] || '';
+      const matchesOwner = ownerIds.size > 0 && Array.from(ownerIds).some(uid => {
+        const safeUid = uid.replace(/[^a-zA-Z0-9._-]+/g, '_');
+        return safeUid && keyOwner === safeUid;
+      });
+      const matchesAnonymous = keyOwner === 'anonymous';
+      const matchesTrack = safeIdTokens.some(tok => key.includes(tok));
+      if (matchesOwner || matchesAnonymous || matchesTrack) {
+        collected.push(candidate);
+      }
+    }
+  }
+
+  // Sécurité anti-suppression d'une pochette partagée encore référencée par un autre morceau du même utilisateur
+  const uniqueUrls = Array.from(new Set(collected.filter(Boolean)));
+  const finalUrlsToDelete = [];
+  for (const urlCandidate of uniqueUrls) {
+    const key = r2Storage.extractR2KeyFromUrl(urlCandidate);
+    if (!key) continue;
+    if (/^covers\//i.test(key)) {
+      try {
+        const refCheck = await query(
+          `SELECT 1 FROM songs
+           WHERE NOT (id = ANY($1::text[]) OR task_id = ANY($1::text[]))
+             AND (cover_url = $2 OR album_cover = $2)
+           LIMIT 1`,
+          [idList, urlCandidate]
+        );
+        if (refCheck.rows && refCheck.rows.length > 0) {
+          continue;
+        }
+      } catch {}
+    }
+    finalUrlsToDelete.push(urlCandidate);
+  }
+
+  return await r2Storage.deleteR2MediaUrls(finalUrlsToDelete);
+}
+
+function registerR2StorageRoutes(targetApp) {
+  targetApp.get('/api/storage/status', (_req, res) => {
+    const cfg = r2Storage.getR2Config();
+    return res.json({
+      success: true,
+      provider: 'cloudflare-r2',
+      configured: cfg.configured,
+      bucket: cfg.bucketName,
+      publicUrl: cfg.publicUrl,
+    });
+  });
+
+  // 1. Génération d'URL présignée PUT (sécurisée côté serveur, idéale pour fichiers lourds > 4 Mo)
+  targetApp.post('/api/storage/presign', async (req, res) => {
+    try {
+      if (!r2Storage.isR2Configured()) {
+        return res.status(503).json({ success: false, error: 'Stockage Cloudflare R2 non configuré.' });
+      }
+      const { category = 'audio', userId = 'anonymous', trackId = '', fileName = '', contentType = '' } = req.body || {};
+      const signed = await r2Storage.createPresignedUploadUrl({
+        category,
+        userId,
+        trackId,
+        fileName,
+        contentType,
+        expiresIn: 300,
+      });
+      return res.json(signed);
+    } catch (err) {
+      await logAdminIncidentToDb({ severity: 'error', source: 'r2-presign', title: 'Erreur URL présignée R2', message: err.message }).catch(() => {});
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 2. Upload direct côté serveur (base64 / Data URL -> PutObject R2)
+  targetApp.post('/api/storage/upload', async (req, res) => {
+    try {
+      if (!r2Storage.isR2Configured()) {
+        return res.status(503).json({ success: false, error: 'Stockage Cloudflare R2 non configuré.' });
+      }
+      const { base64Data, dataUrl, category = 'audio', userId = 'anonymous', trackId = '', fileName = '', contentType = '' } = req.body || {};
+      const payload = base64Data || dataUrl || '';
+      if (!payload) {
+        return res.status(400).json({ success: false, error: 'base64Data ou dataUrl requis.' });
+      }
+      const uploaded = await r2Storage.uploadBase64ToR2({
+        base64Data: payload,
+        category,
+        userId,
+        trackId,
+        fileName,
+        contentType,
+      });
+      return res.json(uploaded);
+    } catch (err) {
+      await logAdminIncidentToDb({ severity: 'error', source: 'r2-upload', title: 'Erreur upload R2', message: err.message }).catch(() => {});
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 3. Miroir serveur d'un fichier audio/vidéo/pochette généré par l'IA directement dans Cloudflare R2
+  targetApp.post('/api/storage/mirror', async (req, res) => {
+    try {
+      if (!r2Storage.isR2Configured()) {
+        return res.status(503).json({ success: false, error: 'Stockage Cloudflare R2 non configuré.' });
+      }
+      const { sourceUrl, category = 'audio', userId = 'anonymous', trackId = '', fileName = '' } = req.body || {};
+      if (!sourceUrl) {
+        return res.status(400).json({ success: false, error: 'sourceUrl requis.' });
+      }
+      const mirrored = await r2Storage.mirrorRemoteUrlToR2({
+        sourceUrl,
+        category,
+        userId,
+        trackId,
+        fileName,
+      });
+      return res.json(mirrored);
+    } catch (err) {
+      await logAdminIncidentToDb({ severity: 'error', source: 'r2-mirror', title: 'Erreur miroir média R2', message: err.message }).catch(() => {});
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 4. Nettoyage immédiat d'un fichier orphelin/partiel sur Cloudflare R2 après échec d'upload ou de pipeline
+  targetApp.post('/api/storage/delete', async (req, res) => {
+    try {
+      if (!r2Storage.isR2Configured()) {
+        return res.json({ success: true, deletedKeys: [] });
+      }
+      const sbUser = await verifySupabaseJwt(req.headers.authorization);
+      const reqUserId = String((sbUser && sbUser.id) || req.body?.userId || '').trim();
+      if (!reqUserId) {
+        return res.status(401).json({ success: false, error: 'Utilisateur requis.' });
+      }
+      const safeUid = reqUserId.replace(/[^a-zA-Z0-9._-]+/g, '_');
+      const rawUrls = Array.isArray(req.body?.urls) ? req.body.urls : (req.body?.url ? [req.body.url] : []);
+      const rawKeys = Array.isArray(req.body?.keys) ? req.body.keys : (req.body?.key ? [req.body.key] : []);
+      const candidateKeys = [
+        ...rawKeys.map(k => String(k || '').replace(/^\/+/, '').trim()),
+        ...rawUrls.map(u => r2Storage.extractR2KeyFromUrl(u)).filter(Boolean),
+      ];
+      const allowedKeys = candidateKeys.filter(k => {
+        if (!k || k.includes('..')) return false;
+        const parts = k.split('/');
+        return parts.length >= 3 && (parts[1] === safeUid || parts[1] === 'anonymous');
+      });
+      if (allowedKeys.length === 0) {
+        return res.json({ success: true, deletedKeys: [] });
+      }
+      const result = await r2Storage.deleteR2ObjectsByKeys(allowedKeys);
+      return res.json({ success: true, deletedKeys: result.deletedKeys || [], errors: result.errors || [] });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+}
+
+registerR2StorageRoutes(app);
+
 // ======================= ROUTES EXISTANTES COMPATIBILITÉ =======================
 app.get('/api/health', async (_req, res) => {
   try {
     await ensureDbReady();
     const dbCheck = await query('SELECT NOW() AS time');
-    return res.json({ status: 'ok', database: 'connected', engine: Boolean(getEngineApiKey()), time: dbCheck.rows[0].time });
+    return res.json({ status: 'ok', database: 'connected', engine: Boolean(getEngineApiKey()), storage: r2Storage.isR2Configured() ? 'cloudflare-r2' : 'fallback', time: dbCheck.rows[0].time });
   } catch (err) {
     return res.status(500).json({ status: 'error', message: err.message });
   }
@@ -552,15 +899,42 @@ app.post('/api/credits/deduct', async (req, res) => {
   }
 });
 
-// Enregistrement création dans Neon PostgreSQL
+// Enregistrement création dans Neon PostgreSQL (refuse les médias blob:/base64 d'uploads échoués)
 app.post('/api/songs', async (req, res) => {
   try {
     await ensureDbReady();
     const s = req.body || {};
     if (!s.id && !s.taskId) return res.status(400).json({ success: false, error: 'id ou taskId requis.' });
-    const rowId = String(s.id || s.taskId);
-    const coverVal = String(s.albumCover || s.coverUrl || s.cover_url || s.album_cover || '');
-    const metaJson = (s.metadata && typeof s.metadata === 'object') ? JSON.stringify(s.metadata) : '{}';
+    const rowId = String(s.id || s.taskId).trim();
+    const statusLower = String(s.status || 'processing').trim().toLowerCase();
+
+    // Ne jamais conserver une entrée échouée / inutilisable en base de données
+    if (statusLower === 'failed' || statusLower === 'echoue') {
+      const taskIdVal = String(s.taskId || s.task_id || rowId).trim();
+      await query('DELETE FROM songs WHERE id = $1 OR task_id = $1 OR id = $2 OR task_id = $2', [rowId, taskIdVal]);
+      return res.json({ success: true, id: rowId, skippedFailed: true });
+    }
+
+    const audioUrl = sanitizePersistableMediaUrl(s.audioUrl || s.audio_url || '');
+    const audioUrl2 = sanitizePersistableMediaUrl(s.audioUrl2 || s.audio_url_2 || '');
+    const videoUrl = sanitizePersistableMediaUrl(s.videoUrl || s.video_url || '');
+    const vocalUrl = sanitizePersistableMediaUrl(s.vocalUrl || s.vocal_url || '');
+    const instrumentalUrl = sanitizePersistableMediaUrl(s.instrumentalUrl || s.instrumental_url || '');
+    const coverVal = sanitizePersistableMediaUrl(s.albumCover || s.coverUrl || s.cover_url || s.album_cover || '', { allowSvgDataUri: true });
+    const toolCat = String(s.toolCategory || s.tool_category || 'generation').trim().toLowerCase();
+
+    // Pour une création terminée de type cover_art sans média distant valide, ne pas enregistrer
+    if ((statusLower === 'termine' || statusLower === 'completed') && toolCat === 'cover_art' && !/^https?:\/\//i.test(coverVal)) {
+      return res.status(422).json({ success: false, error: 'Téléversement de la pochette incomplet : entrée non enregistrée.' });
+    }
+
+    const cleanMeta = (s.metadata && typeof s.metadata === 'object') ? { ...s.metadata } : {};
+    if (cleanMeta.customCoverUrl) {
+      cleanMeta.customCoverUrl = sanitizePersistableMediaUrl(cleanMeta.customCoverUrl);
+      if (!cleanMeta.customCoverUrl) cleanMeta.isCustomUploadedCover = false;
+    }
+    const metaJson = JSON.stringify(cleanMeta);
+
     await query(
       `INSERT INTO songs (id, user_id, title, style, occasion, recipient, lyrics, prompt, audio_url, audio_url_2, video_url, vocal_url, instrumental_url, cover_url, album_cover, task_id, audio_id, audio_id_2, tool_category, status, metadata, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21::jsonb, CURRENT_TIMESTAMP)
@@ -593,17 +967,17 @@ app.post('/api/songs', async (req, res) => {
         String(s.recipient || '').slice(0, 150),
         s.lyrics || '',
         s.prompt || '',
-        s.audioUrl || s.audio_url || '',
-        s.audioUrl2 || s.audio_url_2 || '',
-        s.videoUrl || s.video_url || '',
-        s.vocalUrl || s.vocal_url || '',
-        s.instrumentalUrl || s.instrumental_url || '',
+        audioUrl,
+        audioUrl2,
+        videoUrl,
+        vocalUrl,
+        instrumentalUrl,
         coverVal,
         coverVal,
         s.taskId || s.task_id || rowId,
         s.audioId || s.audio_id || '',
         s.audioId2 || s.audio_id_2 || '',
-        s.toolCategory || s.tool_category || 'generation',
+        toolCat || 'generation',
         s.status || 'processing',
         metaJson,
       ]
@@ -614,15 +988,79 @@ app.post('/api/songs', async (req, res) => {
   }
 });
 
-// Suppression création dans Neon PostgreSQL + Explorer associé
+// Suppression définitive d'une création dans Supabase, Neon PostgreSQL, Explorer associé + fichiers médias Cloudflare R2
 app.delete('/api/songs/:id', async (req, res) => {
   try {
     await ensureDbReady();
     const id = String(req.params.id || '').trim();
     if (!id) return res.status(400).json({ success: false, error: 'id requis.' });
-    await query('DELETE FROM songs WHERE id = $1 OR task_id = $1', [id]);
-    await query('DELETE FROM explorer_posts WHERE id = $1 OR original_song_id = $1', [id]);
-    return res.json({ success: true, id });
+
+    const authHeader = req.headers.authorization || '';
+    const sbUser = await verifySupabaseJwt(authHeader);
+    const reqUserId = String((sbUser && sbUser.id) || req.body?.userId || req.query?.userId || '').trim();
+    const extraMediaUrls = Array.isArray(req.body?.mediaUrls) ? req.body.mediaUrls : [];
+    const relatedIds = Array.isArray(req.body?.relatedIds) ? req.body.relatedIds : [];
+    const taskIdParam = String(req.body?.taskId || req.query?.taskId || '').trim();
+
+    const candidateIdSet = new Set([id]);
+    if (taskIdParam) candidateIdSet.add(taskIdParam);
+    for (const rid of relatedIds) {
+      if (rid && String(rid).trim()) candidateIdSet.add(String(rid).trim());
+    }
+
+    // Résoudre tous les IDs liés (id + task_id) et vérifier la propriété avant suppression
+    const initialIds = Array.from(candidateIdSet);
+    const neonMatch = await query(
+      `SELECT id, user_id, task_id, audio_url, audio_url_2, video_url, vocal_url, instrumental_url, cover_url, album_cover, metadata
+       FROM songs WHERE id = ANY($1::text[]) OR task_id = ANY($1::text[])`,
+      [initialIds]
+    );
+    const preCollectedUrls = [];
+    const preCollectedOwners = [];
+    for (const row of (neonMatch.rows || [])) {
+      if (sbUser && row.user_id && String(row.user_id) !== String(sbUser.id)) {
+        return res.status(403).json({ success: false, error: 'Seul le propriétaire peut supprimer cette création.' });
+      }
+      if (row.id) candidateIdSet.add(String(row.id));
+      if (row.task_id) candidateIdSet.add(String(row.task_id));
+      if (row.user_id) preCollectedOwners.push(String(row.user_id));
+      preCollectedUrls.push(...r2Storage.extractMediaUrlsFromRecord(row));
+    }
+
+    const sbPre = await collectSupabaseCreationMediaUrls(Array.from(candidateIdSet), authHeader);
+    if (sbUser && sbPre.ownerIds.some(oid => oid && String(oid) !== String(sbUser.id))) {
+      return res.status(403).json({ success: false, error: 'Seul le propriétaire peut supprimer cette création.' });
+    }
+    for (const mid of (sbPre.matchedIds || [])) candidateIdSet.add(mid);
+    for (const oid of (sbPre.ownerIds || [])) preCollectedOwners.push(oid);
+    preCollectedUrls.push(...(sbPre.urls || []));
+
+    const allIds = Array.from(candidateIdSet);
+
+    // 1. Supprimer les enregistrements en base (Neon songs + explorer_posts + Supabase creations)
+    const delSongsRes = await query('DELETE FROM songs WHERE id = ANY($1::text[]) OR task_id = ANY($1::text[])', [allIds]);
+    const delExpRes = await query('DELETE FROM explorer_posts WHERE id = ANY($1::text[]) OR original_song_id = ANY($1::text[])', [allIds]);
+    const sbDelRes = await deleteSupabaseCreationsRows(allIds, authHeader, sbUser ? sbUser.id : reqUserId);
+
+    // 2. Purger tous les fichiers médias associés (audio, vidéo, pochette, etc.) dans Cloudflare R2
+    const r2Cleanup = await purgeCreationMediaFromR2(allIds, {
+      extraMediaUrls,
+      reqUserId,
+      authHeader,
+      preCollectedUrls,
+      preCollectedOwners,
+    }).catch((err) => ({ deletedKeys: [], errors: [err.message] }));
+
+    return res.json({
+      success: true,
+      id,
+      allIds,
+      deletedNeonSongs: delSongsRes.rowCount || 0,
+      deletedExplorerPosts: delExpRes.rowCount || 0,
+      deletedSupabase: sbDelRes,
+      deletedR2Keys: r2Cleanup.deletedKeys || [],
+      r2Errors: r2Cleanup.errors || [],
+    });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -910,13 +1348,71 @@ app.post('/api/explorer', async (req, res) => {
   }
 });
 
+// Retrait d'une chanson d'Explorer UNIQUEMENT par son propriétaire (conserve la création dans "Mes créations" et sur Cloudflare R2)
 app.delete('/api/explorer/:id', async (req, res) => {
   try {
     await ensureDbReady();
     const id = String(req.params.id || '').trim();
-    if (!id) return res.status(400).json({ success: false });
-    await query('DELETE FROM explorer_posts WHERE id = $1 OR original_song_id = $1', [id]);
-    return res.json({ success: true, id });
+    if (!id) return res.status(400).json({ success: false, error: 'Identifiant requis.' });
+
+    const authHeader = req.headers.authorization || '';
+    const sbUser = await verifySupabaseJwt(authHeader);
+    if (!sbUser || !sbUser.id) {
+      return res.status(401).json({ success: false, error: 'Authentification requise pour retirer une chanson d\'Explorer.' });
+    }
+    const callerUid = String(sbUser.id).trim();
+    const originalSongIdParam = String(req.body?.originalSongId || req.query?.originalSongId || '').trim();
+
+    const candidateIds = Array.from(new Set([id, originalSongIdParam].filter(Boolean)));
+    const expRows = await query(
+      'SELECT id, original_song_id, user_id FROM explorer_posts WHERE id = ANY($1::text[]) OR original_song_id = ANY($1::text[])',
+      [candidateIds]
+    );
+
+    const allIds = new Set(candidateIds);
+    for (const row of (expRows.rows || [])) {
+      if (row.user_id && String(row.user_id).trim() !== callerUid) {
+        return res.status(403).json({ success: false, error: 'Seul le propriétaire de cette chanson peut la retirer d\'Explorer.' });
+      }
+      if (row.id) allIds.add(String(row.id));
+      if (row.original_song_id) allIds.add(String(row.original_song_id));
+    }
+
+    const finalIdList = Array.from(allIds);
+
+    // Si aucun post trouvé dans explorer_posts, vérifier l'appartenance dans Supabase creations avant mise à jour
+    if ((expRows.rows || []).length === 0) {
+      const sbCheck = await collectSupabaseCreationMediaUrls(finalIdList, authHeader);
+      if (sbCheck.ownerIds.some(oid => oid && String(oid).trim() !== callerUid)) {
+        return res.status(403).json({ success: false, error: 'Seul le propriétaire de cette chanson peut la retirer d\'Explorer.' });
+      }
+    }
+
+    // 1. Retirer uniquement de la table publique explorer_posts (pour ce propriétaire)
+    const delRes = await query(
+      'DELETE FROM explorer_posts WHERE (id = ANY($1::text[]) OR original_song_id = ANY($1::text[])) AND user_id = $2',
+      [finalIdList, callerUid]
+    );
+
+    // 2. Mettre à jour isPublic = false dans songs et Supabase creations SANS supprimer la création ni aucun fichier R2
+    await query(
+      `UPDATE songs
+       SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'explorerPostId') || '{"isPublic":false,"publishedToExplorer":false}'::jsonb,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE (id = ANY($1::text[]) OR task_id = ANY($1::text[])) AND user_id = $2`,
+      [finalIdList, callerUid]
+    ).catch(() => {});
+
+    const sbUnpub = await unpublishSupabaseCreationMetadata(finalIdList, authHeader, callerUid);
+
+    return res.json({
+      success: true,
+      id,
+      removedFromExplorer: true,
+      keptInCreations: true,
+      deletedExplorerRows: delRes.rowCount || 0,
+      supabaseUpdated: Boolean(sbUnpub && sbUnpub.updated),
+    });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -1042,20 +1538,48 @@ app.get('/api/share/:id', async (req, res) => {
   }
 });
 
-// ======================= NOTIFICATIONS UTILISATEUR (COMPTE & SUCCÈS UNIQUEMENT) & INCIDENTS ADMIN =======================
+// ======================= NOTIFICATIONS UTILISATEUR (UNIQUES, IDEMPOTENTES & SUPPRESSION DÉFINITIVE) & INCIDENTS ADMIN =======================
+function buildNotificationDedupeKey({ dedupeKey = '', userId = '', category = 'info', title = '', content = '' }) {
+  const explicit = String(dedupeKey || '').trim();
+  if (explicit) {
+    return explicit.slice(0, 190);
+  }
+  const normalized = [
+    String(userId || 'guest').trim().toLowerCase(),
+    String(category || 'info').trim().toLowerCase(),
+    String(title || '').trim().toLowerCase().replace(/\s+/g, ' '),
+    String(content || '').trim().toLowerCase().replace(/\s+/g, ' '),
+  ].join('|');
+  return 'auto_' + crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 40);
+}
+
 app.get('/api/notifications', async (req, res) => {
   try {
     await ensureDbReady();
-    const userId = String(req.query.userId || '').trim();
+    const sbUser = await verifySupabaseJwt(req.headers.authorization);
+    const userId = String((sbUser && sbUser.id) || req.query.userId || '').trim() || 'guest';
     const r = await query(
       `SELECT * FROM user_notifications
        WHERE (is_error IS NULL OR is_error = FALSE)
          AND COALESCE(LOWER(category), '') <> 'error'
          AND (target = 'all' OR target = $1 OR user_id = $1)
+         AND NOT (COALESCE(deleted_by, '[]'::jsonb) ? $1)
        ORDER BY created_at DESC LIMIT 80`,
-      [userId || 'guest']
+      [userId]
     );
-    return res.json({ success: true, notifications: r.rows });
+    // Déduplication défensive par dedupe_key ou signature (titre + contenu)
+    const seenKeys = new Set();
+    const uniqueRows = [];
+    for (const row of (r.rows || [])) {
+      if (!row) continue;
+      const sig = (row.dedupe_key && String(row.dedupe_key).trim())
+        ? `k:${String(row.dedupe_key).trim()}`
+        : `tc:${String(row.title || '').trim().toLowerCase()}|${String(row.content || '').trim().toLowerCase()}`;
+      if (seenKeys.has(sig)) continue;
+      seenKeys.add(sig);
+      uniqueRows.push(row);
+    }
+    return res.json({ success: true, notifications: uniqueRows });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -1064,7 +1588,8 @@ app.get('/api/notifications', async (req, res) => {
 app.post('/api/notifications', async (req, res) => {
   try {
     await ensureDbReady();
-    const { userId, category = 'info', categoryLabel = 'Notification', badgeColor, title, subject = '', content, isError = false } = req.body || {};
+    const sbUser = await verifySupabaseJwt(req.headers.authorization);
+    const { userId, category = 'info', categoryLabel = 'Notification', badgeColor, title, subject = '', content, isError = false, dedupeKey = '' } = req.body || {};
     if (!title && !content) return res.status(400).json({ success: false, error: 'title ou content requis.' });
 
     // Séparation stricte : toute alerte ou erreur part uniquement vers l'administration, jamais chez l'utilisateur
@@ -1074,20 +1599,168 @@ app.post('/api/notifications', async (req, res) => {
         source: subject || 'app-client',
         title: title || 'Incident client',
         message: content || title,
-        userId: userId || '',
+        userId: (sbUser && sbUser.id) || userId || '',
       });
       return res.json({ success: true, id: incId, routedToAdmin: true });
     }
 
-    const id = `notif_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
-    const uid = String(userId || 'guest');
-    const colBadge = badgeColor || 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300';
-    await query(
-      `INSERT INTO user_notifications (id, user_id, target, category, category_label, badge_color, title, subject, content, is_error)
-       VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, FALSE)`,
-      [id, uid, category, categoryLabel, colBadge, String(title || 'Notification Nzembo').slice(0, 250), String(subject).slice(0, 250), String(content || '')]
+    const uid = String((sbUser && sbUser.id) || userId || 'guest').trim();
+    const cleanTitle = String(title || 'Notification Nzembo').trim().slice(0, 250);
+    const cleanSubject = String(subject || '').trim().slice(0, 250);
+    const cleanContent = String(content || cleanTitle).trim();
+    const finalDedupeKey = buildNotificationDedupeKey({
+      dedupeKey,
+      userId: uid,
+      category,
+      title: cleanTitle,
+      content: cleanContent,
+    });
+
+    // Vérifier d'abord toute existence préalable par dedupe_key ou contenu identique pour cet utilisateur
+    const existing = await query(
+      `SELECT * FROM user_notifications
+       WHERE user_id = $1
+         AND (
+           dedupe_key = $2
+           OR (LOWER(TRIM(title)) = LOWER(TRIM($3)) AND LOWER(TRIM(content)) = LOWER(TRIM($4)))
+         )
+       ORDER BY created_at DESC LIMIT 1`,
+      [uid, finalDedupeKey, cleanTitle, cleanContent]
     );
-    return res.json({ success: true, id });
+    if (existing.rows && existing.rows.length > 0) {
+      return res.json({
+        success: true,
+        deduplicated: true,
+        id: existing.rows[0].id,
+        dedupeKey: finalDedupeKey,
+        notification: existing.rows[0],
+      });
+    }
+
+    const id = `notif_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+    const colBadge = badgeColor || 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300';
+    const ins = await query(
+      `INSERT INTO user_notifications (id, user_id, target, category, category_label, badge_color, title, subject, content, is_error, dedupe_key)
+       VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, FALSE, $9)
+       ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL AND dedupe_key <> '' DO NOTHING
+       RETURNING *`,
+      [id, uid, category, categoryLabel, colBadge, cleanTitle, cleanSubject, cleanContent, finalDedupeKey]
+    );
+
+    if (!ins.rows || ins.rows.length === 0) {
+      const raced = await query(
+        `SELECT * FROM user_notifications WHERE user_id = $1 AND dedupe_key = $2 LIMIT 1`,
+        [uid, finalDedupeKey]
+      );
+      return res.json({
+        success: true,
+        deduplicated: true,
+        id: (raced.rows[0] && raced.rows[0].id) || id,
+        dedupeKey: finalDedupeKey,
+        notification: raced.rows[0] || null,
+      });
+    }
+
+    return res.json({
+      success: true,
+      deduplicated: false,
+      id: ins.rows[0].id,
+      dedupeKey: finalDedupeKey,
+      notification: ins.rows[0],
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Suppression définitive d'une notification individuelle en base de données
+app.delete('/api/notifications/:id', async (req, res) => {
+  try {
+    await ensureDbReady();
+    const sbUser = await verifySupabaseJwt(req.headers.authorization);
+    const uid = String((sbUser && sbUser.id) || req.body?.userId || req.query?.userId || '').trim();
+    const notifId = String(req.params.id || '').trim();
+    const dedupeKey = String(req.body?.dedupeKey || req.query?.dedupeKey || '').trim();
+    if (!notifId && !dedupeKey) {
+      return res.status(400).json({ success: false, error: 'Identifiant de notification requis.' });
+    }
+
+    const found = await query(
+      `SELECT id, user_id, target, dedupe_key FROM user_notifications
+       WHERE id = $1 OR ($2 <> '' AND user_id = $3 AND dedupe_key = $2)
+       LIMIT 5`,
+      [notifId, dedupeKey, uid || 'guest']
+    );
+
+    let deletedPersonal = 0;
+    let hiddenBroadcast = 0;
+    for (const row of (found.rows || [])) {
+      if (String(row.target || '') === 'all') {
+        if (uid) {
+          await query(
+            `UPDATE user_notifications
+             SET deleted_by = CASE
+               WHEN NOT (COALESCE(deleted_by, '[]'::jsonb) ? $2)
+               THEN COALESCE(deleted_by, '[]'::jsonb) || to_jsonb($2::text)
+               ELSE COALESCE(deleted_by, '[]'::jsonb)
+             END
+             WHERE id = $1`,
+            [row.id, uid]
+          );
+          hiddenBroadcast++;
+        }
+      } else {
+        // Notification personnelle : vérifier propriétaire si uid disponible puis supprimer définitivement
+        if (!uid || String(row.user_id) === uid || String(row.target) === uid || String(row.user_id) === 'guest') {
+          const d = await query('DELETE FROM user_notifications WHERE id = $1', [row.id]);
+          deletedPersonal += d.rowCount || 0;
+        }
+      }
+    }
+
+    return res.json({
+      success: true,
+      id: notifId,
+      deletedPersonal,
+      hiddenBroadcast,
+      permanent: true,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Vider définitivement toutes les notifications d'un utilisateur en base de données
+app.delete('/api/notifications', async (req, res) => {
+  try {
+    await ensureDbReady();
+    const sbUser = await verifySupabaseJwt(req.headers.authorization);
+    const uid = String((sbUser && sbUser.id) || req.body?.userId || req.query?.userId || '').trim();
+    if (!uid) {
+      return res.status(400).json({ success: false, error: 'userId requis.' });
+    }
+
+    const delRes = await query(
+      `DELETE FROM user_notifications
+       WHERE (user_id = $1 OR target = $1)
+         AND COALESCE(target, '') <> 'all'`,
+      [uid]
+    );
+
+    const hideRes = await query(
+      `UPDATE user_notifications
+       SET deleted_by = COALESCE(deleted_by, '[]'::jsonb) || to_jsonb($1::text)
+       WHERE target = 'all'
+         AND NOT (COALESCE(deleted_by, '[]'::jsonb) ? $1)`,
+      [uid]
+    );
+
+    return res.json({
+      success: true,
+      cleared: true,
+      deletedPersonal: delRes.rowCount || 0,
+      hiddenBroadcast: hideRes.rowCount || 0,
+    });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -1690,6 +2363,41 @@ app.delete('/api/admin/promos/:id', requireAdminAuth('promos'), async (req, res)
   }
 });
 
+// 4b. Suppression administrateur d'une création (base de données + Explorer + fichiers Cloudflare R2)
+app.delete('/api/admin/songs/:id', requireAdminAuth('songs'), async (req, res) => {
+  try {
+    await ensureDbReady();
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ success: false, error: 'id requis.' });
+
+    const extraMediaUrls = Array.isArray(req.body?.mediaUrls) ? req.body.mediaUrls : [];
+    const r2Cleanup = await purgeCreationMediaFromR2(id, {
+      extraMediaUrls,
+      authHeader: req.headers.authorization || '',
+    }).catch((err) => ({ deletedKeys: [], errors: [err.message] }));
+
+    await query('DELETE FROM songs WHERE id = $1 OR task_id = $1', [id]);
+    await query('DELETE FROM explorer_posts WHERE id = $1 OR original_song_id = $1', [id]);
+
+    // Nettoyer aussi la ligne de métadonnées dans Supabase creations si présente
+    try {
+      const { url: sbUrl, anonKey } = getSupabaseEnv();
+      const sbKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || anonKey || '').trim();
+      if (sbUrl && sbKey) {
+        const cleanId = encodeURIComponent(id);
+        await fetch(`${sbUrl}/rest/v1/creations?or=(id.eq.${cleanId},task_id.eq.${cleanId})`, {
+          method: 'DELETE',
+          headers: { apikey: sbKey, Authorization: `Bearer ${sbKey}` },
+        }).catch(() => {});
+      }
+    } catch {}
+
+    return res.json({ success: true, id, deletedR2Keys: r2Cleanup.deletedKeys || [] });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // 5. Gestion des collaborateurs Admin
 app.get('/api/admin/collaborators', requireAdminAuth('team'), async (_req, res) => {
   try {
@@ -1871,4 +2579,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { app, ensureDbReady, registerEngineProxyRoutes };
+module.exports = { app, ensureDbReady, registerEngineProxyRoutes, registerR2StorageRoutes };

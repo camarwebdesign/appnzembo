@@ -518,15 +518,18 @@ async function creditOrderOnce(order, { paymentId = null, reference = null, rawP
       ]
     );
 
+    const payDedupeKey = `payment_ok_${String(updatedOrder.id || '').trim()}`;
     await client.query(
-      `INSERT INTO user_notifications (id, user_id, target, category, category_label, badge_color, title, subject, content, is_error)
-       VALUES ($1, $2, $2, 'info', 'Paiement validé', 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300', $3, $4, $5, FALSE)`,
+      `INSERT INTO user_notifications (id, user_id, target, category, category_label, badge_color, title, subject, content, is_error, dedupe_key)
+       VALUES ($1, $2, $2, 'payment', 'Paiement validé', 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300', $3, $4, $5, FALSE, $6)
+       ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL AND dedupe_key <> '' DO NOTHING`,
       [
-        `notif_pay_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        `notif_pay_${String(updatedOrder.id || Date.now()).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 90)}`,
         dbUserId,
         'Crédits ajoutés à ton compte',
         `+${creditsToAdd} crédits disponibles (${updatedOrder.amount} ${updatedOrder.currency})`,
         `Ton paiement SasPay (${updatedOrder.id}) a été confirmé. Nouveau solde : ${newBalance} crédits.`,
+        payDedupeKey,
       ]
     );
 
